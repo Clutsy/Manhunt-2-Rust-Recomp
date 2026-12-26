@@ -181,6 +181,12 @@ impl MdlEntry {
         self.bones.iter().find(|b| b.offset == offset as usize)
     }
 
+    /// Name of the entry's root bone (matches the INST class names, e.g.
+    /// `asy_bodB` or `EST_Garage_Button_(S)`).
+    pub fn root_bone_name(&self) -> &str {
+        self.bone(self.root_bone).map(|b| b.name.as_str()).unwrap_or("")
+    }
+
     pub fn vertex_count(&self) -> usize {
         self.meshes.iter().map(|m| m.vertices.len()).sum()
     }
@@ -216,6 +222,13 @@ impl Mdl {
 
     pub fn triangle_count(&self) -> usize {
         self.entries.iter().map(|e| e.triangle_count()).sum()
+    }
+
+    /// Find the first model entry whose root bone has this name.
+    pub fn find_entry_by_root_bone(&self, name: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.root_bone_name().eq_ignore_ascii_case(name))
     }
 }
 

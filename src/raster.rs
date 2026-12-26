@@ -6,7 +6,7 @@
 //! external graphics library is used.
 
 use crate::tex::TexArchive;
-use crate::world::World;
+use crate::world::{World, WorldVertex};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -89,6 +89,24 @@ pub struct WorldTextures {
     pub fallback: Vec<[u8; 3]>,
     pub missing: Vec<String>,
     pub found: usize,
+}
+
+impl WorldTextures {
+    /// Append a material slot for a model texture and return its index.
+    pub fn add_external(&mut self, set: &TextureSet, name: &str, rgba: [u8; 4]) -> u16 {
+        self.slots.push(if name.is_empty() { None } else { set.texture(name) });
+        self.fallback.push([rgba[0], rgba[1], rgba[2]]);
+        (self.slots.len() - 1) as u16
+    }
+}
+
+/// Entity geometry block (world-space vertices, faces, material slots).
+pub struct ExtraBlock {
+    pub vertices: Vec<WorldVertex>,
+    pub faces: Vec<[u16; 3]>,
+    pub face_materials: Vec<u16>,
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
 }
 
 /// Decode the texture of every world material from the loaded archives.
@@ -339,40 +357,64 @@ fn raster_triangle(
     }
 }
 
-/// Render the world from `camera` into an RGBA8 frame.
-pub fn render_world(
-    world: &World,
-    textures: &WorldTextures,
-    camera: &Camera,
-    width: u32,
-    height: u32,
-) -> Frame {
-    let w = width.max(1) as usize;
-    let h = height.max(1) as usize;
-    let mut pixels = vec![pack(SKY_RGB[0], SKY_RGB[1], SKY_RGB[2]); w * h];
-    let mut depth = vec![0.0f32; w * h];
-    let (right, up, forward) = camera.basis();
-    let focal = 1.0 / (camera.fov_y_deg.clamp(5.0, 170.0).to_radians() * 0.5).tan();
-    let aspect = width as f32 / height as f32;
-    let near = camera.near.max(0.001);
-    let light = normalize([0.45, 0.8, 0.35]);
+/// Distance from a point to an axis-aligned box (0 when inside).
+fn aabb_distance(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
+    let mut d2 = 0.0f32;
+    for k in 0..3 {
+        let v = if p[k] < min[k] {
+            min[k] - p[k]
+        } else if p[k] > max[k] {
+            p[k] - max[k]
+        } else {
+            0.0
+        };
+        d2 += v * v;
+    }
+    d2.sqrt()
+}
 
-    for block in &world.blocks {
-        let mut view_verts: Vec<ClipVert> = Vec::with_capacity(block.vertices.len());
-        for v in &block.vertices {
-            let d = sub(v.pos, camera.pos);
-            view_verts.push(ClipVert {
-                view: [dot(d, right), dot(d, up), dot(d, forward)],
-                pos: v.pos,
-                color: [
-                    v.color[0] as f32 / 255.0,
-                    v.color[1] as f32 / 255.0,
-                    v.color[2] as f32 / 255.0,
-                ],
-                uv: v.uv,
-            });
-        }
-        for (fi, tri) in block.faces.iter().enumerate() {
+/// Transform world-space vertices into camera space.
+fn view_space(
+    vertices: &[WorldVertex],
+    camera: &Camera,
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+) -> Vec<ClipVert> {
+    let mut out = Vec::with_capacity(vertices.len());
+    for v in vertices {
+        let d = sub(v.pos, camera.pos);
+        out.push(ClipVert {
+            view: [dot(d, right), dot(d, up), dot(d, forward)],
+            pos: v.pos,
+            color: [
+                v.color[0] as f32 / 255.0,
+                v.color[1] as f32 / 255.0,
+                v.color[2] as f32 / 255.0,
+            ],
+            uv: v.uv,
+        });
+    }
+    out
+}
+
+/// Rasterize one triangle list (world block or extra entity block).
+#[allow(clippy::too_many_arguments)]
+fn draw_block(
+    view_verts: &[ClipVert],
+    faces: &[[u16; 3]],
+    face_materials: &[u16],
+    textures: &WorldTextures,
+    focal: f32,
+    aspect: f32,
+    near: f32,
+    light: [f32; 3],
+    pixels: &mut [u32],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+) {
+    for (fi, tri) in faces.iter().enumerate() {
             let a = view_verts[tri[0] as usize];
             let b = view_verts[tri[1] as usize];
             let c = view_verts[tri[2] as usize];
@@ -383,7 +425,7 @@ pub fn render_world(
             let nl = dot(n, n).sqrt();
             let ndotl = if nl > 1e-12 { dot(n, light).abs() / nl } else { 0.5 };
             let shade = 0.42 + 0.58 * ndotl;
-            let material = block.face_materials.get(fi).copied().unwrap_or(0) as usize;
+            let material = face_materials.get(fi).copied().unwrap_or(0) as usize;
             let tex = textures.slots.get(material).and_then(|s| s.as_ref());
             let fallback = textures.fallback.get(material).copied().unwrap_or([128, 128, 128]);
 
@@ -407,8 +449,8 @@ pub fn render_world(
                         tex,
                         fallback,
                         shade,
-                        &mut pixels,
-                        &mut depth,
+                        pixels,
+                        depth,
                         w,
                         h,
                     );
@@ -426,12 +468,83 @@ pub fn render_world(
                 tex,
                 fallback,
                 shade,
-                &mut pixels,
-                &mut depth,
+                pixels,
+                depth,
                 w,
                 h,
             );
+    }
+}
+
+/// Draw distance for entity blocks (farther blocks are skipped).
+const EXTRA_DRAW_DIST: f32 = 48.0;
+
+/// Render the world from `camera` into an RGBA8 frame.
+pub fn render_world(
+    world: &World,
+    textures: &WorldTextures,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+) -> Frame {
+    render_scene(world, &[], textures, camera, width, height)
+}
+
+/// Render the world plus optional entity blocks.
+pub fn render_scene(
+    world: &World,
+    extra: &[ExtraBlock],
+    textures: &WorldTextures,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+) -> Frame {
+    let w = width.max(1) as usize;
+    let h = height.max(1) as usize;
+    let mut pixels = vec![pack(SKY_RGB[0], SKY_RGB[1], SKY_RGB[2]); w * h];
+    let mut depth = vec![0.0f32; w * h];
+    let (right, up, forward) = camera.basis();
+    let focal = 1.0 / (camera.fov_y_deg.clamp(5.0, 170.0).to_radians() * 0.5).tan();
+    let aspect = width as f32 / height as f32;
+    let near = camera.near.max(0.001);
+    let light = normalize([0.45, 0.8, 0.35]);
+
+    for block in &world.blocks {
+        let view_verts = view_space(&block.vertices, camera, right, up, forward);
+        draw_block(
+            &view_verts,
+            &block.faces,
+            &block.face_materials,
+            textures,
+            focal,
+            aspect,
+            near,
+            light,
+            &mut pixels,
+            &mut depth,
+            w,
+            h,
+        );
+    }
+    for block in extra {
+        if aabb_distance(camera.pos, block.aabb_min, block.aabb_max) > EXTRA_DRAW_DIST {
+            continue;
         }
+        let view_verts = view_space(&block.vertices, camera, right, up, forward);
+        draw_block(
+            &view_verts,
+            &block.faces,
+            &block.face_materials,
+            textures,
+            focal,
+            aspect,
+            near,
+            light,
+            &mut pixels,
+            &mut depth,
+            w,
+            h,
+        );
     }
 
     let mut rgba = vec![0u8; w * h * 4];

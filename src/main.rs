@@ -440,8 +440,8 @@ fn cmd_recomp() -> Result<(), String> {
         "\n{count} / {total} functions ({:.3}% by count), {bytes} code bytes ported",
         100.0 * count as f64 / total as f64
     );
-    println!("Asset layer: GLG/text scripts, GXT, TEX (DDS/DXT), MDL (PMLC), IFP (ANCT), DLRW world geometry, FSB headers: implemented");
-    println!("Runtime (mh2play): software renderer + Win32 window/input, reads only the game data files (no original exe or DLLs)");
-    println!("Next phases: collision/player physics, entities and models in the world, animation playback, audio (FSB), video (Bink), UI, game logic functions");
+    println!("Asset layer: GLG/text scripts, GXT, TEX (DDS/DXT), MDL (PMLC), IFP (ANCT), DLRW world geometry, INST entities, FSB headers: implemented");
+    println!("Runtime (mh2play): software renderer + Win32 window/input, entities from modelspc.mdl placed in the world, first-person walk physics (collider from world triangles); reads only the game data files (no original exe or DLLs)");
+    println!("Next phases: animation playback, doors/triggers/game logic, audio (FSB), video (Bink), UI, remaining executable functions");
     Ok(())
 }

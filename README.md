@@ -23,8 +23,11 @@ worlds, text) remain the input of the asset loaders, as for any recompilation.
 | BSP world containers (`DLRW`): header + relocation table | implemented |
 | **World geometry (`DLRW`)**: bounds, 132-ish global materials, geometry blocks (same header as MDL meshes, type 0x252 = 40-byte vertices) | **implemented**: 48/48 worlds, 2,050 blocks, 1,316,671 vertices, 842,951 triangles |
 | **Software renderer** (perspective camera, near clip, z-buffer, perspective-correct texture mapping, vertex tint, two-sided light, alpha-test) | **implemented**, pure Rust |
-| **Win32 window + keyboard** (GDI DIB presentation, W/A/S/D, arrows, Shift, Esc) | **implemented**, direct FFI only |
-| `mh2play` runtime: `info`, `probe`, `shot` (PNG), `play` (window) | **implemented** |
+| **INST entities** (`entity_pc.inst`: class, resource, Z-up position + quaternion, instance type, properties `int`/`flo`/`boo`/`str`) | **implemented**: 16/16 files, 9,629 entities, 101,482 properties |
+| **Entities in the world**: `modelspc.mdl` entries matched by root bone name, placed with quaternion + position, textured from `modelspc.tex` | **implemented**: A01 527/629 entities drawn, 123,538 extra triangles, 173/173 model textures |
+| **Player physics** (collider from DLRW triangles, cylinder vs walls, floor snap, step-up 0.55, gravity, jump) | **implemented** (`walk` test command + unit tests) |
+| **Win32 window + keyboard** (GDI DIB presentation, W/A/S/D, arrows, Space, Shift, Esc) | **implemented**, direct FFI only |
+| `mh2play` runtime: `info`, `probe`, `shot` (PNG), `walk` (headless physics test), `play` (first-person walk, `--fly` free camera) | **implemented** |
 | FSB3/FSB4 sound banks: header + sample-name scan | identify only; audio decode pending |
 | `Manhunt2.exe` analysis: PE sections, imports, function inventory | implemented |
 | Recompiled game functions (with original addresses + unit tests) | 9 functions, see `mh2recomp recomp` |
@@ -45,7 +48,9 @@ cargo run --release --bin mh2recomp -- mdl "Manhunt2/Desert Eagle/Desert_Eagle_(
 cargo run --release --bin mh2play -- info Manhunt2/levels/A01_Escape_Asylum/scene1_pc.bsp
 cargo run --release --bin mh2play -- shot Manhunt2/levels/A01_Escape_Asylum/scene1_pc.bsp out/a01.png --size 1280x720
 cargo run --release --bin mh2play -- play Manhunt2/levels/A01_Escape_Asylum/scene1_pc.bsp
+cargo run --release --bin mh2play -- play Manhunt2/levels/A01_Escape_Asylum/scene1_pc.bsp --no-entities --fly
 cargo run --release --bin mh2play -- play Manhunt2/levels/A12_Plaza/scene1_pc.bsp --size 800x450 --frames 30
+cargo run --release --bin mh2play -- walk Manhunt2/levels/A01_Escape_Asylum/scene1_pc.bsp --seconds 3
 cargo run --release --bin mh2play -- probe Manhunt2/levels/A01_Escape_Asylum/scene1_pc.bsp
 ```
 
@@ -54,12 +59,20 @@ the BSP). Without camera options they run a two-stage search for a start view:
 eye height 1.6 above the ground layer, only on walkable floor triangles, best
 open coverage. `--cam x,y,z,yaw,pitch` selects an exact view.
 
-`play` controls: **W/A/S/D** move, **Space/Ctrl** up/down, **arrow keys** look,
-**Shift** fast, **Esc** quit. Frames are rendered on the CPU at the requested
-`--size` and presented stretched to the window.
+Entities are loaded automatically from `entity_pc.inst`, `modelspc.mdl` and
+`modelspc.tex` next to the BSP (`--no-entities` disables them).
+
+`play` is first-person walking: **W/A/S/D** move, **arrow keys** look,
+**Space** jump, **Shift** run, **Esc** quit. The start position is the `player`
+entity of the level; gravity, floor snap, step-up and wall sliding use the world
+triangles (`walk` runs the same physics headless and prints the path). With
+`--fly` the camera is free again: **Space/Ctrl** up/down, **Shift** fast.
+Frames are rendered on the CPU at the requested `--size` and presented
+stretched to the window (about 39 ms per 800x450 frame with A01 entities).
 
 Previews rendered by `mh2play shot` are in `previews/` (`a01_asylum.png`,
-`a06_cia_trap.png`, `a12_plaza.png`, `a16_tv_studio.png`).
+`a01_start.png` — the player start view with entities —, `a06_cia_trap.png`,
+`a12_plaza.png`, `a16_tv_studio.png`).
 
 ## Prior art checked online (no code or binaries downloaded into the project)
 
@@ -77,22 +90,22 @@ Previews rendered by `mh2play shot` are in `previews/` (`a01_asylum.png`,
 
 ## What is still missing to play
 
-1. **World viewer is not a game yet**: `play` is free-fly, with no collision and no player.
-2. **Collision and physics**: parse `collisions_pc.col` (COL), `mapai_pc.grf` (AI grid/cover),
-   floor/wall sliding, gravity, stairs, doors. Spawn points and triggers.
-3. **Entities and models in the world**: parse `entity_pc.inst` (placements) and
-   render/pose `modelspc.mdl` entries at their world transforms (MDL parser and OBJ
-   exporter already exist); place the player model (`Danny_Ingame-DAsy`).
-4. **Animation playback**: sample IFP tracks (quaternions/positions) and skinned
-   meshes for characters; camera cuts (`*.bin`).
-5. **Game logic**: mission scripts (GLG LevelSetup plus binary `.bin` logic),
-   objectives, AI, execution system, scoring, save/load. The executable side:
-   ~16,225 of 16,234 functions are still not recompiled (9 done).
-6. **Audio**: FSB3/FSB4 sample decode (FMOD codecs: ADPCM/MPEG/etc.), 3D sound,
+1. **Game logic**: mission scripts (GLG LevelSetup plus binary `.bin` logic),
+   objectives, AI, enemies, doors, triggers, execution system, scoring, save/load.
+   The executable side: ~16,225 of 16,234 functions are still not recompiled (9 done).
+2. **Animation playback**: IFP tracks are parsed but not sampled; characters are drawn
+   in bind pose (skin palette not decoded, rigid parent-bone transform). No camera cuts.
+3. **Missing entities**: classes without a model entry are skipped (A01: 25 of them,
+   e.g. `Trigger`, `EntitySound_(ES)`, `AIAction`, `PFX`, pickups, the player model
+   `Danny_Ingame-DAsy` which lives in another MDL). No animation states, no interaction.
+4. **HUD and UI**: GXT/TEX parsers exist, no menu or HUD layer yet.
+5. **Audio**: FSB3/FSB4 sample decode (FMOD codecs: ADPCM/MPEG/etc.), 3D sound,
    music, speech; `.fev`/`.fxb` event banks.
-7. **Video and UI**: Bink `.bik` playback; HUD/menus from `picload_pc.tex`,
-   `gui_pc.tex`, GXT strings (parsers exist, no UI layer yet).
-8. **Extras**: weather/fog from LevelSetup, decals, particles, mod overlays,
+6. **Video**: Bink `.bik` playback.
+7. **Physics refinement**: `collisions_pc.col` and `mapai_pc.grf` are not decoded;
+   walking uses the world render triangles (no doors, ladders, cover, crouch or
+   camera collision yet).
+8. **Extras**: fog/weather from LevelSetup, decals/particles, mod overlays,
    removal of the original limits (2 GB memory, 80 KB text-script cap, ...).
 
 ## Notes
@@ -101,3 +114,8 @@ Previews rendered by `mh2play shot` are in `previews/` (`a01_asylum.png`,
   source code, documentation and small rendered previews.
 - Verification (`verify`) parses all real assets in the `Manhunt2` folder and
   reports totals and failures.
+- Coordinates: DLRW worlds and renderer are Y-up; INST placements are Z-up and
+  converted with `world = (x, z, -y)`. MDL meshes are treated as Y-up like the world.
+- INST chunk layout: class C string, resource C string, pad to 4 bytes with `'p'`
+  (0x70), position 3xf32, quaternion 4xf32, optional instance-name C string
+  (short chunks end here), pad to 4, then 12-byte property records.

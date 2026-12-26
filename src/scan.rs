@@ -1,7 +1,7 @@
 //! Dataset inventory and end-to-end verification against a real game folder.
 
 use crate::container::Z2HM_MAGIC;
-use crate::{bsp, fsb, glg, gxt, ifp, mdl, pe, script, tex, world};
+use crate::{bsp, fsb, glg, gxt, ifp, inst, mdl, pe, script, tex, world};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -219,6 +219,44 @@ pub fn verify_game(root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
+    // ---- INST (entity placement chunks) --------------------------------
+    {
+        let mut total = 0usize;
+        let mut ok = 0usize;
+        let mut entities = 0usize;
+        let mut properties = 0usize;
+        let mut classes = std::collections::BTreeSet::new();
+        let mut insts = std::collections::BTreeSet::new();
+        for path in files.iter().filter(|p| {
+            extension(p) == "inst"
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.eq_ignore_ascii_case("entity_pc.inst"))
+                    .unwrap_or(false)
+        }) {
+            total += 1;
+            match read_file(path).and_then(|raw| inst::InstFile::parse(&raw)) {
+                Ok(f) => {
+                    ok += 1;
+                    entities += f.entities.len();
+                    for e in &f.entities {
+                        properties += e.props.len();
+                        classes.insert(e.class_name.clone());
+                        insts.insert(e.inst_name.clone());
+                    }
+                }
+                Err(e) => report.failures.push(format!("INST {}: {e}", path.display())),
+            }
+        }
+        if total > 0 {
+            report.lines.push(format!(
+                "INST  : {ok}/{total} entity_pc.inst files, {entities} placed entities, {properties} properties, {} classes, {} instance types",
+                classes.len(),
+                insts.len()
+            ));
+        }
+    }
+
     // ---- IFP (ANCT animation libraries) --------------------------------
     {
         let mut total = 0usize;
@@ -319,6 +357,7 @@ pub fn verify_game(root: &Path) -> Result<VerifyReport, String> {
     }
 
     // ---- FSB (FMOD sound banks, header scan) ---------------------------
+
     {
         let mut total = 0usize;
         let mut ok = 0usize;
