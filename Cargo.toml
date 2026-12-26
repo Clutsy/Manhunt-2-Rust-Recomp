@@ -1,0 +1,23 @@
+[package]
+name = "manhunt2-recomp"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room Rust recompilation of Manhunt 2 (Rockstar Leeds PC, 2009): asset formats, executable analysis and recompiled functions"
+license = "MIT OR Apache-2.0"
+repository = ""
+
+[lib]
+name = "manhunt2_recomp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mh2recomp"
+path = "src/main.rs"
+
+[[bin]]
+name = "mh2play"
+path = "src/bin/mh2play.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
