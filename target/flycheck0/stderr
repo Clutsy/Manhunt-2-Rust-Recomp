@@ -1,2 +1,4 @@
     Checking manhunt2-recomp v0.1.0 (C:\Users\Privato\Desktop\documenti denis\Manhunt 2 Rust Recomp)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.91s
+error: could not compile `manhunt2-recomp` (lib) due to 2 previous errors; 26 warnings emitted
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `manhunt2-recomp` (lib test) due to 2 previous errors; 26 warnings emitted

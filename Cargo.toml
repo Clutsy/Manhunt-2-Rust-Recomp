@@ -18,6 +18,10 @@ path = "src/main.rs"
 name = "mh2play"
 path = "src/bin/mh2play.rs"
 
+[[bin]]
+name = "mh2vm"
+path = "src/bin/mh2vm.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

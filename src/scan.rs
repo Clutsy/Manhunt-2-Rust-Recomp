@@ -400,6 +400,7 @@ pub fn verify_game(root: &Path) -> Result<VerifyReport, String> {
         let mut functions = 0usize;
         let mut goals = 0usize;
         let mut states = 0usize;
+        let mut with_source = 0usize;
         for path in files.iter().filter(|p| extension(p) == "mls") {
             total += 1;
             match read_file(path).and_then(|raw| mls::MlsFile::parse(&raw)) {
@@ -409,12 +410,15 @@ pub fn verify_game(root: &Path) -> Result<VerifyReport, String> {
                     functions += m.function_count();
                     goals += m.goals.len();
                     states += m.states.len();
+                    if m.scripts.iter().any(|s| s.source.is_some()) {
+                        with_source += 1;
+                    }
                 }
                 Err(e) => report.failures.push(format!("MLS {}: {e}", path.display())),
             }
         }
         report.lines.push(format!(
-            "MLS   : {ok}/{total} mission script files, {scripts} script chunks, {functions} functions, {goals} GOAL* strings, {states} state names (bytecode VM not executed)"
+            "MLS   : {ok}/{total} mission script files, {scripts} script chunks, {functions} functions, {goals} GOAL* strings, {states} state names, {with_source}/{total} files with original source text (bytecode disassembler, VM not executed)"
         ));
     }
 

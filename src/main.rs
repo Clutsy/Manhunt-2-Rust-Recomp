@@ -1,6 +1,6 @@
 //! `mh2recomp` command line tool.
 
-use manhunt2_recomp::{bik, bsp, col, fsb, glg, grf, gxt, ifp, mdl, mission, mls, pe, png, recomp, scan, script, tex};
+use manhunt2_recomp::{bik, bsp, col, fsb, glg, grf, gxt, ifp, mdl, mission, mls, mls_disasm, pe, png, recomp, scan, script, tex};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -24,7 +24,9 @@ USAGE:
   mh2recomp fsb <file.fsb> wav <index|name> <out.wav>  decode a sample (IMA ADPCM) to WAV
   mh2recomp mission <level_dir>        level setup from resource1.glg (player, fog, weather) + goals
   mh2recomp levels <game_dir>          ordered level list from the global init script
-  mh2recomp mls <file.mls>             compiled mission scripts: scripts, functions, goals, states
+  mh2recomp mls <file.mls> [--list] [--script <name|idx>] [--source] [--disasm]
+                                       compiled mission scripts: functions, goals, states; native source text (SRCE)
+                                       and bytecode explainer (calls named, strings, jumps, vars)
   mh2recomp bik <file.bik>             Bink video header (size, frames, fps); codec not decoded
   mh2recomp col <collisions_pc.col>    collision class entries: names, bounding spheres, vertices
   mh2recomp grf <mapai_pc.grf>         AI navigation graph header + named graph points
@@ -482,6 +484,69 @@ fn cmd_mls(args: &[String]) -> Result<(), String> {
     if m.scripts.len() > 14 {
         println!("  ... {} more script chunks", m.scripts.len() - 14);
     }
+
+    // Optional script views: --source / --disasm / --list with --script <name|index>.
+    let mut want_source = false;
+    let mut want_disasm = false;
+    let mut list_scripts = false;
+    let mut script_sel: Option<String> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" => want_source = true,
+            "--disasm" => want_disasm = true,
+            "--list" => list_scripts = true,
+            "--script" => {
+                i += 1;
+                script_sel = args.get(i).cloned();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if list_scripts {
+        for (k, s) in m.scripts.iter().enumerate() {
+            println!(
+                "  [{k:3}] {:<24} entity {:<28} fn={:<2} words={:<6} strings={:<4} syms={:<3} source={}",
+                s.name,
+                s.entity,
+                s.functions.len(),
+                s.word_count(),
+                s.strings.len(),
+                s.symbols.len(),
+                s.source.is_some()
+            );
+        }
+        return Ok(());
+    }
+    if !want_source && !want_disasm {
+        return Ok(());
+    }
+    let pick = |sel: &Option<String>| -> Option<&mls::MlsScript> {
+        match sel {
+            Some(s) => match s.parse::<usize>() {
+                Ok(k) => m.scripts.get(k),
+                Err(_) => m.scripts.iter().find(|sc| &sc.name == s),
+            },
+            None => m.scripts.first(),
+        }
+    };
+    let script = pick(&script_sel).ok_or_else(|| "script not found (use --list)".to_string())?;
+    if want_source {
+        let src = mls_disasm::source_lines(script);
+        if src.is_empty() {
+            println!("  (no SRCE source text in this script)");
+        } else {
+            for (k, l) in src.iter().enumerate() {
+                println!("{k:4}  {l}");
+            }
+        }
+    }
+    if want_disasm {
+        for l in mls_disasm::disassemble(script) {
+            println!("{l}");
+        }
+    }
     Ok(())
 }
 
@@ -589,7 +654,7 @@ fn cmd_recomp() -> Result<(), String> {
         100.0 * count as f64 / total as f64
     );
     println!("Asset layer: GLG/text scripts, GXT, TEX (DDS/DXT), MDL (PMLC + skin palette), IFP (ANCT), DLRW world geometry, INST entities, FSB3/FSB4 + IMA ADPCM/WAV, MLS mission scripts (chunks/scripts/functions/strings), COL (class entries, spheres, vertices), GRF (GNIA header + node names), BIK header: implemented");
-    println!("Runtime (mh2play): software renderer + Win32 window/input, entities from modelspc.mdl, skinned characters + global player model (third person), HUD text/HP bar from gui_pc.tex, level menu with level icons, GXT objectives, door/trigger/save logic, simplified hunter AI (chase/attack), execution, F5/F9 save/load, music/speech/SFX via WinMM, walk physics (world triangles); reads only the game data files (no original exe or DLLs)");
+    println!("Runtime (mh2play): software renderer + Win32 window/input, entities from modelspc.mdl, skinned characters + global player model (third person), HUD text/HP bar from gui_pc.tex, level menu with level icons, GXT objectives, door/trigger/save logic, simplified hunter AI (patrol on GRF paths, sight/hearing notice, chase, search, attack), execution, F5/F9 save/load, music/speech/SFX via WinMM, walk physics (world triangles); reads only the game data files (no original exe or DLLs)");
     println!("Not done: MLS bytecode VM (functions/offsets/code bytes are decoded, opcodes are not executed), exact original AI/animation state graphs, Bink video decoding, COL character/state volume layouts, physics on COL meshes, remaining executable functions");
     Ok(())
 }
