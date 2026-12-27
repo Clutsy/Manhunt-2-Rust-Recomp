@@ -88,9 +88,87 @@ impl Gxt {
 
     /// Case-insensitive lookup of a text key (the game folds keys itself).
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name))
-            .map(|e| e.text.as_str())
+        self.entry(name).map(|e| e.text.as_str())
+    }
+
+    /// Case-insensitive lookup of a full entry (text and display duration).
+    pub fn entry(&self, name: &str) -> Option<&GxtEntry> {
+        self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+
+    /// PC text lookup for keys used by the scripts. The PC tables keep the
+    /// generic key (`H_RADR1`) and PC-specific overrides with a `_PC` suffix
+    /// (`MOVE1_PC`, `H_SAVE_PC`, `NEX1_PC`, ...); overrides win. Subtitle
+    /// lines use the alternate-take key `<id>_A` (`LEO35` -> `LEO35_A`), and
+    /// an id ending in a take letter (`LEO16A`) also tries `<base>_A`.
+    pub fn get_pc(&self, name: &str) -> Option<&GxtEntry> {
+        let mut cands = Vec::new();
+        // Scripts built for a console ask keys with that platform suffix
+        // (`ADVTUT_WII` in A14); the PC table stores `<key>_PC`.
+        let upper = name.to_ascii_uppercase();
+        for suf in ["_WII", "_PS2", "_PSP", "_XBOX", "_PC"] {
+            if upper.ends_with(suf) && name.len() > suf.len() {
+                let base = &name[..name.len() - suf.len()];
+                cands.push(format!("{base}_PC"));
+                cands.push(base.to_string());
+            }
+        }
+        cands.extend([
+            format!("{name}_PC"),
+            name.to_string(),
+            format!("{name}_A_PC"),
+            format!("{name}_A"),
+        ]);
+        let bytes = name.as_bytes();
+        if bytes.len() > 2 && bytes[bytes.len() - 1].is_ascii_alphabetic() {
+            if let Ok(s) = std::str::from_utf8(&bytes[..bytes.len() - 1]) {
+                cands.push(format!("{s}_A"));
+            }
+        }
+        for c in &cands {
+            if let Some(e) = self.entry(c) {
+                return Some(e);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pc_overrides_and_subtitle_takes_resolve() {
+        let Ok(raw) = std::fs::read("Manhunt2/levels/A01_Escape_Asylum/A01_Escape_Asylum.gxt") else { return };
+        let g = Gxt::parse(&raw).expect("A01 gxt");
+        let r = g.get_pc("H_RADR1").expect("H_RADR1");
+        assert_eq!(r.duration_ms, 10240);
+        assert!(r.text.starts_with("The radar shows you"));
+        // PC-only override keys.
+        let save = g.get_pc("H_SAVE").expect("H_SAVE -> H_SAVE_PC");
+        assert_eq!(save.name, "H_SAVE_PC");
+        assert_eq!(save.duration_ms, 1856);
+        let move1 = g.get_pc("MOVE1").expect("MOVE1 -> MOVE1_PC");
+        assert_eq!(move1.name, "MOVE1_PC");
+        assert_eq!(g.get_pc("MTG5").map(|e| e.name.as_str()), Some("MTG5_PC"));
+        assert_eq!(g.get_pc("NEX1").map(|e| e.name.as_str()), Some("NEX1_PC"));
+        // PC override wins when both keys exist.
+        assert_eq!(g.get_pc("H_RUN").map(|e| e.name.as_str()), Some("H_RUN_PC"));
+        // Subtitles: alternate take `_A`, and take-letter id `LEO16A` -> `LEO16_A`.
+        assert_eq!(g.get_pc("LEO35").map(|e| e.name.as_str()), Some("LEO35_A"));
+        assert_eq!(g.get_pc("LEO16A").map(|e| e.name.as_str()), Some("LEO16_A"));
+        assert!(g.get_pc("NO_SUCH_TAG").is_none());
+    }
+
+    #[test]
+    fn console_suffix_key_resolves_to_pc_override() {
+        let Ok(raw) = std::fs::read("Manhunt2/levels/A14_SugarFactory/A14_SugarFactory.gxt") else { return };
+        let g = Gxt::parse(&raw).expect("A14 gxt");
+        // The A14 script calls DisplayGameText('ADVTUT_WII'); only the PC
+        // table entry ADVTUT_PC exists.
+        let e = g.get_pc("ADVTUT_WII").expect("ADVTUT_WII -> ADVTUT_PC");
+        assert_eq!(e.name, "ADVTUT_PC");
+        assert!(g.get_pc("ADVTUT").is_some());
     }
 }

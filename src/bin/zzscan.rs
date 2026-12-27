@@ -46,6 +46,30 @@ fn main() {
         eprintln!("usage: zzscan <mls> [token...]");
         return;
     }
+    if let Some(path) = args[0].strip_prefix("@skin=") {
+        let mut wt = manhunt2_recomp::raster::WorldTextures { slots: Vec::new(), fallback: Vec::new(), missing: Vec::new(), found: 0 };
+        let mut set = manhunt2_recomp::raster::TextureSet::new();
+        let es = manhunt2_recomp::scene::build_entities(Path::new(path), &mut wt, &mut set);
+        let inst = es.inst.as_ref().unwrap();
+        for s in &es.skinned {
+            let e = &inst.entities[s.entity_idx];
+            println!("skinned idx={:3} class={:24} res={:34} inst={}", s.entity_idx, e.class_name, e.resource, e.inst_name);
+        }
+        return;
+    }
+    if let Some(path) = args[0].strip_prefix("@inst=") {
+        let raw = std::fs::read(path).unwrap();
+        let inst = manhunt2_recomp::inst::InstFile::parse(&raw).unwrap();
+        for (i, e) in inst.entities.iter().enumerate() {
+            let r = e.resource.to_ascii_lowercase();
+            let n = e.inst_name.to_ascii_lowercase();
+            let c = e.class_name.to_ascii_lowercase();
+            if r.contains("hunter") || r.contains("leader") || n.contains("hunter") || n.contains("leader") || c.contains("plr") || n.contains("trigger") || c.contains("trigger") || c.contains("save") {
+                println!("{i:3} class={:22} res={:36} inst={:24} pos={:?}", e.class_name, e.resource, e.inst_name, e.world_pos());
+            }
+        }
+        return;
+    }
     let raw = std::fs::read(&args[0]).unwrap();
     let mls = MlsFile::parse(&raw).unwrap();
     if let Some(spec) = args[1..].iter().find(|a| a.starts_with("@dump=")) {
@@ -131,7 +155,10 @@ fn main() {
         }
         println!("== command call arities from source vs table:");
         for (name, (table, calls)) in &seen {
-            let bad = calls.keys().any(|a| Some(*a) != *table) || table.is_none();
+            // Vec3D-returning calls pass a hidden destination pointer: source
+            // argument count + 1 is the bytecode argument count.
+            let hidden = matches!(name.as_str(), "GetEntityPosition" | "GetEntityView");
+            let bad = calls.keys().any(|a| Some(*a) != *table && !(hidden && *table == Some(a + 1))) || table.is_none();
             if bad {
                 let counts: Vec<String> = calls.iter().map(|(a, (n, ex))| format!("{a} args x{n} ({ex})")).collect();
                 println!("  {name:34} table={:?} calls={}", table, counts.join(", "));
@@ -282,12 +309,12 @@ fn main() {
                         let tag = t[1..1 + end].to_string();
                         if !tag.is_empty() && !tag.contains(' ') {
                             if tags.insert(tag.clone()) {
-                                let hit = gxt.as_ref().and_then(|g| g.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&tag)));
-                                let ghit = global.as_ref().and_then(|g| g.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&tag)));
+                                let hit = gxt.as_ref().and_then(|g| g.get_pc(&tag));
+                                let ghit = global.as_ref().and_then(|g| g.get_pc(&tag));
                                 let status = if let Some(e) = hit {
-                                    format!("LEVEL '{}' ({} ms)", e.text.chars().take(60).collect::<String>(), e.duration_ms)
+                                    format!("LEVEL {} '{}' ({} ms)", e.name, e.text.chars().take(60).collect::<String>(), e.duration_ms)
                                 } else if let Some(e) = ghit {
-                                    format!("GLOBAL '{}' ({} ms)", e.text.chars().take(60).collect::<String>(), e.duration_ms)
+                                    format!("GLOBAL {} '{}' ({} ms)", e.name, e.text.chars().take(60).collect::<String>(), e.duration_ms)
                                 } else {
                                     "MISSING".to_string()
                                 };

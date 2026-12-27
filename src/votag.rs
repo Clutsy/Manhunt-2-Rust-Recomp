@@ -115,9 +115,9 @@ impl VoiceMap {
         crc32(format!("scripted\\{}\\{}\\pc_stream.wav", self.level, base).as_bytes())
     }
 
-    /// Resolve a script speech id (`LEO10`) or tag (`LEO10_A`) to its
-    /// `Scripted.fsb` sample.
-    pub fn resolve(&self, id: &str) -> Option<VoiceHit> {
+    /// Resolve a script speech id (`LEO10`) or tag (`LEO10_A`) through a named
+    /// record of the level `.tag` table and its CRC in `Scripted.dir`.
+    pub fn resolve_tag(&self, id: &str) -> Option<VoiceHit> {
         let id = id.trim();
         if id.is_empty() {
             return None;
@@ -141,6 +141,40 @@ impl VoiceMap {
                 if let Some(&sample) = self.dir.get(&self.path_crc(&v)) {
                     return Some(VoiceHit { sample, tag: entry.name.clone(), duration_ms: entry.duration_ms });
                 }
+            }
+        }
+        None
+    }
+
+    /// Resolve a script speech id to its `Scripted.fsb` sample: named tag
+    /// first, then the path named after the id itself.
+    pub fn resolve(&self, id: &str) -> Option<VoiceHit> {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.resolve_tag(id) {
+            return Some(hit);
+        }
+        // No tag record matched: the sample path is still named after the
+        // speech id itself (`LEO16A` -> `scripted\<level>\leo16a\pc_stream.wav`,
+        // sample 93 in A01, 1789 ms). The alternate tag `LE16A_A` has no CRC
+        // of its own; the script id is the path base.
+        let lower = id.to_ascii_lowercase();
+        let mut direct: Vec<String> = vec![lower.clone()];
+        if let Some(stripped) = lower.strip_suffix("_a") {
+            direct.push(stripped.to_string());
+        } else {
+            direct.push(format!("{lower}_a"));
+        }
+        for v in direct {
+            if let Some(&sample) = self.dir.get(&self.path_crc(&v)) {
+                let entry = self.tags.find(id).or_else(|| self.tags.find(&format!("{id}_A")));
+                return Some(VoiceHit {
+                    sample,
+                    tag: entry.map(|e| e.name.clone()).unwrap_or_else(|| id.to_string()),
+                    duration_ms: entry.map(|e| e.duration_ms).unwrap_or(0),
+                });
             }
         }
         None
@@ -192,6 +226,15 @@ mod tests {
         // Explicit tag names resolve the same way as the bare speech ids.
         assert_eq!(map.resolve("LEO10_A").map(|h| h.sample), Some(87));
         assert_eq!(map.resolve("DAN6_A").map(|h| h.sample), Some(34));
+        // Script id without a matching tag record: the path is the id itself.
+        let alt = map.resolve("LEO16A").expect("LEO16A -> leo16a");
+        assert_eq!(alt.sample, 93);
+        assert_eq!(alt.tag, "LEO16A");
+        // Tags present in the .tag but with no CRC in Scripted.dir and no
+        // script request stay unresolved (no sample in any bank).
+        for orphan in ["HTB1_A", "REZNIK1", "REZNIK2", "LE16A_A"] {
+            assert!(map.resolve(orphan).is_none(), "{orphan} has no sample");
+        }
         assert!(map.resolve("NO_SUCH_VOICE").is_none());
     }
 }

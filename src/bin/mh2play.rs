@@ -12,7 +12,7 @@ use manhunt2_recomp::grf::GrfFile;
 use manhunt2_recomp::gxt::Gxt;
 use manhunt2_recomp::hud;
 use manhunt2_recomp::mission;
-use manhunt2_recomp::mls::MlsFile;
+use manhunt2_recomp::mls::{MlsFile, MlsScript};
 use manhunt2_recomp::mls_vm::{AiGoal, AiGoalKind, GameHost, ScriptEngine};
 use manhunt2_recomp::physics::{Collider, MoveInput, Player, EYE_HEIGHT};
 use manhunt2_recomp::png;
@@ -20,6 +20,7 @@ use manhunt2_recomp::raster::{
     self, load_world_textures, Camera, Frame, TextureSet, WorldTextures,
 };
 use manhunt2_recomp::scene::{self, ActorRig, EntityScene};
+use manhunt2_recomp::sfxmap::SfxMap;
 use manhunt2_recomp::votag::VoiceMap;
 use manhunt2_recomp::world::World;
 use std::path::Path;
@@ -585,7 +586,7 @@ const ANIM_DEAD: u8 = 4;
 struct Enemy {
     name: String,
     inst_idx: usize,
-    skinned_idx: usize,
+    skinned_idx: Option<usize>,
     pos: [f32; 3],
     yaw: f32,
     hp: i32,
@@ -640,69 +641,135 @@ fn interp_keys(keys: &[(f32, [f32; 3])], t: f32) -> [f32; 3] {
     ks[ks.len() - 1].1
 }
 
+/// GXT lookup for script texts (level table first, then global `game.gxt`).
+/// Returns `(clean text, duration ms, key)`; `Gxt::get_pc` applies PC
+/// overrides (`_PC`) and subtitle takes (`_A`).
+fn gxt_lookup(level: Option<&Gxt>, global: Option<&Gxt>, id: &str) -> Option<(String, u32, String)> {
+    for g in [level, global].into_iter().flatten() {
+        if let Some(e) = g.get_pc(id) {
+            return Some((mission::clean_game_text(&e.text), e.duration_ms, e.name.clone()));
+        }
+    }
+    None
+}
+
+/// Register GXT display durations on the VM host for `IsGameTextDisplaying`:
+/// exact keys plus the base key of `_PC` overrides (`MOVE1_PC` -> `MOVE1`).
+fn register_gxt_durations(host: &mut GameHost, g: &Gxt) {
+    for e in &g.entries {
+        if e.duration_ms == 0 {
+            continue;
+        }
+        let name = e.name.to_ascii_uppercase();
+        let is_pc = name.ends_with("_PC");
+        let dur = e.duration_ms as i64;
+        if is_pc {
+            let base = name[..name.len() - 3].to_string();
+            host.gxt_durations.insert(name, dur);
+            host.gxt_durations.insert(base, dur);
+        } else {
+            host.gxt_durations.entry(name).or_insert(dur);
+        }
+    }
+}
+
+/// Word wrap for HUD game text.
+fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > max_chars {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 /// Script-requested speech/subtitle (`PlayScriptAudioStream*`,
-/// `FrisbeeSpeechPlay`): play a voice sample from the level speech bank and
-/// show the GXT subtitle on the HUD.
+/// `FrisbeeSpeechPlay`) or level SFX event (`PlayAudioLoopedFromEntity`,
+/// `PlayScriptAudioStreamAux`): voices play from `Scripted.fsb` (tag CRC),
+/// SFX events from the level `SFX/<short>.fsb` bank, subtitles from GXT.
+/// Unmapped ids log a warning and stay silent (no random speech bank sample).
 fn play_script_speech(
     id: &str,
     origin: &str,
-    speech: &Option<SoundBank>,
+    sfx: &mut Option<SfxMap>,
     scripted: &Option<SoundBank>,
     voices: &Option<VoiceMap>,
     gxt: Option<&Gxt>,
+    global: Option<&Gxt>,
     notice: &mut String,
     notice_until: &mut f32,
     elapsed: f32,
     verbose: bool,
 ) {
-    let text = gxt
-        .and_then(|g| g.get(id).or_else(|| g.get(&format!("{id}_A"))))
-        .unwrap_or(id)
-        .to_string();
-    let mut played = false;
-    let mut mapped = false;
-    // Real voice mapping: voice tag -> CRC32 in Scripted.dir -> sample index
-    // in Scripted.fsb.
-    if let (Some(map), Some(bank)) = (voices, scripted) {
-        if let Some(hit) = map.resolve(id) {
-            let n = bank.sample_count();
-            if hit.sample < n {
-                played = bank.play_vol(hit.sample, 1.0, 0.0);
-                mapped = true;
+    let hit = gxt_lookup(gxt, global, id);
+    let text = hit.as_ref().map(|(t, _, _)| t.clone());
+    let shown = text.clone().unwrap_or_else(|| "(no GXT subtitle)".to_string());
+    // 1. Named voice tag -> CRC32 in Scripted.dir -> sample in Scripted.fsb.
+    // 2. Level SFX event (`LEVEL` bank): SFX/<short>.ini -> FEV -> FSB. A
+    //    level event name can also collide with a `Scripted.dir` path
+    //    (`HANG`), so the named tag is checked first and the SFX bank second.
+    // 3. Speech id without a tag record: path named after the id itself
+    //    (`LEO16A` -> `leo16a`, sample 93).
+    let mut voice = voices.as_ref().and_then(|m| m.resolve_tag(id));
+    if voice.is_none() {
+        if let Some(map) = sfx.as_mut() {
+            if let Some((idx, played)) = map.play(id, 1.0, 0.0) {
                 if verbose {
-                    println!(
-                        "[audio] speech {id} from {origin} -> Scripted.fsb sample {n0}/{n} tag {tag} ({ms} ms) (played={played}): {text}",
-                        n0 = hit.sample,
-                        tag = hit.tag,
-                        ms = hit.duration_ms
-                    );
+                    println!("[audio] sfx {id} from {origin} -> SFX {} sample {idx} (played={played})", map.label);
+                }
+                return;
+            }
+        }
+        voice = voices.as_ref().and_then(|m| m.resolve(id));
+    }
+    if let Some(v) = voice {
+        match scripted {
+            Some(bank) => {
+                let n = bank.sample_count();
+                if v.sample < n {
+                    let played = bank.play_vol(v.sample, 1.0, 0.0);
+                    if verbose {
+                        println!(
+                            "[audio] voice {id} from {origin} -> Scripted.fsb sample {n0}/{n} tag {tag} ({ms} ms) (played={played}): {shown}",
+                            n0 = v.sample,
+                            tag = v.tag,
+                            ms = v.duration_ms
+                        );
+                    }
+                }
+            }
+            None => {
+                if verbose {
+                    println!("[audio] voice {id} from {origin} -> tag {} sample {} (muted): {shown}", v.tag, v.sample);
                 }
             }
         }
-    }
-    if !mapped {
-        if let Some(b) = speech {
-            let n = b.sample_count();
-            if n > 0 {
-                // Fallback: the speech bank has numbered samples.
-                let mut hsh: usize = 7;
-                for c in id.bytes() {
-                    hsh = hsh.wrapping_mul(31).wrapping_add(c as usize);
-                }
-                let idx = hsh % n;
-                played = b.play_vol(idx, 1.0, 0.0);
-                if verbose {
-                    println!("[audio] speech {id} from {origin} -> speech bank fallback sample {idx}/{n} (played={played}): {text}");
-                }
-            }
+        // Only voice ids with a GXT entry have a subtitle; voice-only ids
+        // (`BGCRSH`, `SEQ2`, `FLASH1`, ...) must not overwrite the HUD notice
+        // with `ID: ID`.
+        if let Some(t) = &text {
+            *notice = format!("{}: {}", id, truncate(t, 48));
+            *notice_until = elapsed + 3.0;
         }
+        return;
     }
-    if played {
-        *notice = format!("{}: {}", id, truncate(&text, 48));
-    } else {
-        *notice = format!("SPEECH: {}", truncate(&text, 52));
+    // Not mapped: silent, keep the subtitle if the GXT has one.
+    if verbose {
+        println!("[audio] UNMAPPED {id} from {origin} (no Scripted tag, no SFX event): {shown}");
     }
-    *notice_until = elapsed + 3.0;
+    if let Some(t) = &text {
+        *notice = format!("{}: {}", id, truncate(t, 48));
+        *notice_until = elapsed + 3.0;
+    }
 }
 
 fn spatial(cam_yaw: f32, listener: [f32; 3], src: [f32; 3]) -> (f32, f32) {
@@ -726,6 +793,50 @@ fn parse3(s: &str) -> Option<[f32; 3]> {
 
 /// Identifiers of the level state enum (`tLevelState = ( A, B, ... );`) from
 /// the shipped levelscript source; index = value of the `lLevelState` variable.
+fn has_entry(s: &MlsScript, entry: &str) -> bool {
+    s.funcs.iter().any(|f| f.name.eq_ignore_ascii_case(entry))
+}
+
+/// Find the OnEnterTrigger script of a trigger: the script whose entity has
+/// the trigger name (A01), or a shared dispatcher script whose OnEnterTrigger
+/// source names this trigger (A02: every trigger uses `genTrigger`).
+/// `entity_scripts` is the `SetEntityScriptsFromEntity` map: dynamically
+/// named triggers (A02 `TrigC1_(O)`) borrow the script of `Trig1_(O)`.
+fn trigger_script_for(
+    m: &MlsFile,
+    name: &str,
+    entity_scripts: &std::collections::HashMap<String, String>,
+) -> Option<usize> {
+    let mut cur = name.to_ascii_lowercase();
+    for _ in 0..8 {
+        if let Some(i) = trigger_script_direct(m, &cur) {
+            return Some(i);
+        }
+        match entity_scripts.get(&cur) {
+            Some(next) if next != &cur => cur = next.clone(),
+            _ => break,
+        }
+    }
+    None
+}
+
+fn trigger_script_direct(m: &MlsFile, name: &str) -> Option<usize> {
+    if let Some(i) = m
+        .scripts
+        .iter()
+        .position(|s| s.entity.eq_ignore_ascii_case(name) && has_entry(s, "onentertrigger"))
+    {
+        return Some(i);
+    }
+    let needle = format!("'{}'", name.to_ascii_lowercase());
+    m.scripts.iter().position(|s| {
+        has_entry(s, "onentertrigger")
+            && s.source
+                .as_deref()
+                .map_or(false, |src| src.to_ascii_lowercase().contains(&needle))
+    })
+}
+
 fn parse_level_state_enum(source: &str) -> Vec<String> {
     for line in source.lines() {
         let l = line.to_ascii_lowercase();
@@ -906,12 +1017,19 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
             .collect();
         let goal_keys: Vec<String> = goal_pairs.iter().map(|(k, _)| k.to_ascii_uppercase()).collect();
         let goal_texts: Vec<String> = goal_pairs.into_iter().map(|(_, v)| v).collect();
-        // GXT text table: script speech ids (`LEO10`, ...) map to subtitles.
+        // GXT text tables: level subtitles/game texts and the global table
+        // (`game.gxt`). `Gxt::get_pc` applies the PC overrides (`_PC`) and
+        // the subtitle alternate takes (`_A`).
         let gxt: Option<Gxt> = std::fs::read(level_dir.join(format!("{level_folder}.gxt")))
             .ok()
             .and_then(|raw| Gxt::parse(&raw).ok());
+        let global_gxt: Option<Gxt> = std::fs::read(game_root.join("global/game.gxt"))
+            .ok()
+            .and_then(|raw| Gxt::parse(&raw).ok());
+        // Level sound effects: SFX/<short>.{ini,fev,fsb} maps LEVEL events
+        // (`HANG`, `WATERDRIP`, `INMATE1`, ...) to samples of the level bank.
+        let mut sfx_map: Option<SfxMap> = SfxMap::load(game_root, &level_folder);
         let mut music: Option<SoundBank> = None;
-        let mut speech: Option<SoundBank> = None;
         let door_bank: Option<SoundBank> = if opts.mute { None } else { SoundBank::load(&game_root.join("audio/PC/SFX/doors.fsb")).ok() };
         let exec_bank: Option<SoundBank> = if opts.mute { None } else { SoundBank::load(&game_root.join("audio/PC/SFX/execute.fsb")).ok() };
         let weapons_bank: Option<SoundBank> = if opts.mute { None } else { SoundBank::load(&game_root.join("audio/PC/SFX/weapons.fsb")).ok() };
@@ -936,10 +1054,6 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                         }
                     }
                 }
-            }
-            let sp = game_root.join("audio/PC/Speech").join(format!("{level_folder}.fsb"));
-            if sp.is_file() {
-                speech = SoundBank::load(&sp).ok();
             }
         }
         // Real voice mapping: Scripted/<level>.tag + Scripted.dir CRC32 ->
@@ -985,8 +1099,11 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                     trigger_names.push(e.inst_name.clone());
                 } else if cn.contains("syringe") {
                     pickups.push(e.world_pos());
-                } else if (inn.contains("hunter") || inn.contains("leader")) && b.scene.skinned.iter().any(|s| s.entity_idx == i) {
-                    let skinned_idx = b.scene.skinned.iter().position(|s| s.entity_idx == i).unwrap_or(0);
+                } else if (inn.contains("hunter") || inn.contains("leader")) && !cn.starts_with("plr_") {
+                    // Humanoid hunter/leader placement. Some levels (A02) ship
+                    // non-skinned baked models (wat_bod*): they still belong to
+                    // the AI/script layer, only Their visual pose is static.
+                    let skinned_idx = b.scene.skinned.iter().position(|s| s.entity_idx == i);
                     enemies.push(Enemy {
                         name: e.inst_name.to_ascii_lowercase(),
                         inst_idx: i,
@@ -1097,9 +1214,29 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
         let mut engine: Option<ScriptEngine> = mls.as_ref().map(ScriptEngine::new);
         if let Some(eng) = engine.as_mut() {
             eng.host.difficulty = opts.difficulty.unwrap_or(1);
+            // Real GXT display durations: global table first, level table wins.
+            for g in [global_gxt.as_ref(), gxt.as_ref()].into_iter().flatten() {
+                register_gxt_durations(&mut eng.host, g);
+            }
+            // Seed entity positions from the INST placements so
+            // GetEntityPosition(entity) answers with real world coordinates
+            // (elevator, buttons, props, hunters).
+            if let Some(inst) = b.scene.inst.as_ref() {
+                for e in inst.entities.iter() {
+                    if !e.inst_name.is_empty() {
+                        eng.host.positions.entry(e.inst_name.to_ascii_lowercase()).or_insert_with(|| e.world_pos());
+                    }
+                }
+            }
         }
+        let level_script_idx: Option<usize> = mls.as_ref().and_then(|m| {
+            m.scripts
+                .iter()
+                .position(|s| s.name.to_ascii_lowercase().starts_with("levelscript") || s.entity.eq_ignore_ascii_case(&level_folder))
+                .or_else(|| m.scripts.iter().position(|s| s.name.to_ascii_lowercase().contains("levelscript")))
+        });
         let state_info: Option<(u32, Vec<String>)> = mls.as_ref().and_then(|m| {
-            let ls = m.scripts.iter().find(|s| s.name == "levelscript")?;
+            let ls = &m.scripts[level_script_idx?];
             let sym = ls
                 .symbols
                 .iter()
@@ -1112,16 +1249,19 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
         let mut score_logged: Option<String> = None;
         let mut transition_pending: Option<String> = None;
         let mut box_seen: usize = 0;
+        let mut sphere_seen: usize = 0;
         let mut cutscene_png_done = false;
         let mut cutscene_frames = 0u32;
         let mut tour_done: Vec<&'static str> = Vec::new();
+        let mut tour_idx = 0usize;
         let mut vm_start_goal: Option<usize> = None;
         if let Some(m) = &mls {
+            let escripts = engine
+                .as_ref()
+                .map(|e| e.host.entity_scripts.clone())
+                .unwrap_or_default();
             for (ti, name) in trigger_names.iter().enumerate() {
-                trigger_scripts[ti] = m.scripts.iter().position(|s| {
-                    s.entity.eq_ignore_ascii_case(name)
-                        && s.funcs.iter().any(|f| f.name.eq_ignore_ascii_case("onentertrigger"))
-                });
+                trigger_scripts[ti] = trigger_script_for(m, name, &escripts);
             }
             if let Some(want) = &opts.script_entity {
                 let idx = m
@@ -1153,10 +1293,11 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                 triggers.len(),
                 if unmapped.is_empty() { String::new() } else { format!(" (no script: {})", unmapped.join(", ")) }
             );
-            if m.scripts.iter().any(|s| s.name == "levelscript") {
+            if let Some(li) = level_script_idx {
                 let eng = engine.as_mut().expect("engine");
                 eng.max_steps = 500_000;
-                let out = eng.run("levelscript", "oncreate").expect("levelscript oncreate");
+                let lsel = m.scripts[li].entity.clone();
+                let out = eng.run(&lsel, "oncreate").expect("levelscript oncreate");
                 let state_name = if out.finished { "finished" } else if out.waiting { "waiting" } else { "stopped" };
                 println!(
                     "vm: levelscript oncreate {state_name} in {} steps ({} commands, children={}, next_level={:?}, skipped_commands={}, error={:?})",
@@ -1214,44 +1355,86 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                     added_boxes += 1;
                 }
             }
+            let st = engine.as_ref().map(|e| e.host.sphere_triggers.clone()).unwrap_or_default();
+            let mut added_spheres = 0usize;
+            for (name, c, r) in st {
+                let mn = [c[0] - r, c[1] - r, c[2] - r];
+                let mx = [c[0] + r, c[1] + r, c[2] + r];
+                if let Some(k) = trigger_names.iter().position(|n| n.eq_ignore_ascii_case(&name)) {
+                    triggers[k] = c;
+                    trigger_boxes[k] = Some((mn, mx));
+                } else {
+                    trigger_names.push(name);
+                    triggers.push(c);
+                    trigger_boxes.push(Some((mn, mx)));
+                    trigger_scripts.push(None);
+                    added_spheres += 1;
+                }
+            }
+            let escripts = engine
+                .as_ref()
+                .map(|e| e.host.entity_scripts.clone())
+                .unwrap_or_default();
             for (ti, name) in trigger_names.iter().enumerate() {
                 if trigger_boxes[ti].is_some() && trigger_scripts[ti].is_none() {
-                    trigger_scripts[ti] = m.scripts.iter().position(|s| {
-                        s.entity.eq_ignore_ascii_case(name)
-                            && s.funcs.iter().any(|f| f.name.eq_ignore_ascii_case("onentertrigger"))
-                    });
+                    trigger_scripts[ti] = trigger_script_for(m, name, &escripts);
                 }
             }
             println!(
-                "mls: {added_boxes} box triggers from script ({} total, {} with OnEnterTrigger script)",
+                "mls: {added_boxes} box + {added_spheres} sphere triggers from script ({} total, {} with OnEnterTrigger script)",
                 triggers.len(),
                 trigger_scripts.iter().filter(|x| x.is_some()).count()
             );
             box_seen = engine.as_ref().map(|e| e.host.box_triggers.len()).unwrap_or(0);
+            sphere_seen = engine.as_ref().map(|e| e.host.sphere_triggers.len()).unwrap_or(0);
             if let Some(eng) = engine.as_ref() {
                 sync_doors_from_vm(&eng.host, &mut doors);
             }
-            // Create the persistent instance of every trigger script and run its
-            // OnCreate once (sets the script variables like `me`).
-            let mut seen: Vec<usize> = Vec::new();
-            for si in trigger_scripts.iter().flatten() {
-                if seen.contains(si) {
-                    continue;
+            // Create the persistent instance of every trigger script object and
+            // run its OnCreate once (sets `self` = GetEntityName(this), firstRun,
+            // per-trigger variables). Shared dispatcher chunks get one instance
+            // per trigger object.
+            let mut trigger_keys: Vec<(usize, String)> = Vec::new();
+            for (ti, si) in trigger_scripts.iter().enumerate() {
+                if let Some(si) = *si {
+                    // Keep the original trigger name case: `this` / GetEntityName
+                    // returns it and scripts compare case-sensitive literals.
+                    let name = trigger_names[ti].clone();
+                    if !trigger_keys.iter().any(|(a, b)| *a == si && b.eq_ignore_ascii_case(&name)) {
+                        trigger_keys.push((si, name));
+                    }
                 }
-                seen.push(*si);
+            }
+            let trigger_sis: Vec<usize> = trigger_keys.iter().map(|(si, _)| *si).collect();
+            for (si, tname) in &trigger_keys {
                 let s = &m.scripts[*si];
-                if s.funcs.iter().any(|f| f.name.eq_ignore_ascii_case("oncreate")) {
+                if has_entry(s, "oncreate") {
                     let eng = engine.as_mut().expect("engine");
                     eng.max_steps = 500_000;
-                    let out = eng.run_on(&s.entity, "oncreate");
+                    let out = eng.run_trigger(&s.entity, "oncreate", tname);
                     if let Some(o) = out {
                         if !o.finished || o.error.is_some() {
-                            println!("vm: {}::oncreate stopped steps={} error={:?}", s.entity, o.steps, o.error);
+                            println!("vm: {}::oncreate (trigger {}) stopped steps={} error={:?}", s.entity, tname, o.steps, o.error);
                         }
                     }
                 }
             }
-            println!("vm: {} trigger script instances created (OnCreate)", seen.len());
+            // Every other entity script runs its OnCreate at level start too:
+            // hunter/leader scripts register AI goals, subpacks and patrols.
+            for (si, s) in m.scripts.iter().enumerate() {
+                if Some(si) == level_script_idx || !has_entry(s, "oncreate") || trigger_sis.contains(&si) {
+                    continue;
+                }
+                let eng = engine.as_mut().expect("engine");
+                eng.max_steps = 500_000;
+                let out = eng.run_on(&s.entity, "oncreate");
+                if let Some(o) = out {
+                    if o.error.is_some() {
+                        println!("vm: {}::oncreate stopped steps={} error={:?}", s.entity, o.steps, o.error);
+                    }
+                }
+            }
+            println!("vm: {} trigger script instances created (OnCreate), {} entity scripts started", trigger_keys.len(), m.scripts.iter().enumerate().filter(|(si, s)| Some(*si) != level_script_idx && has_entry(s, "oncreate") && !trigger_sis.contains(si)).count());
             if let Some(eng) = engine.as_ref() {
                 let members: usize = eng.host.ai_subpacks.values().map(|v| v.len()).sum();
                 let hpatrol = enemies
@@ -1345,8 +1528,8 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
             goal_texts.len(), doors.len(), triggers.len(), save_points.len(), pickups.len(), enemies.len()
         );
         println!(
-            "audio: music={} speech={} doors={} execute={} weapons={} (punch={} hit={}) (music loop {})",
-            music.is_some(), speech.is_some(), door_bank.is_some(), exec_bank.is_some(), weapons_bank.is_some(),
+            "audio: music={} sfx_events={} doors={} execute={} weapons={} (punch={} hit={}) (music loop {})",
+            music.is_some(), sfx_map.as_ref().map_or(0, |m| m.event_count()), door_bank.is_some(), exec_bank.is_some(), weapons_bank.is_some(),
             punch_idx.is_some(), hit_idx.is_some(), if music_ok { "TRUE" } else { "FALSE" }
         );
         println!("hud: gui_pc.tex hs_bar={} hs_barfill={}", hs_bar.is_some(), hs_barfill.is_some());
@@ -1360,6 +1543,11 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
         let mut goal_hit = vec![false; triggers.len()];
         let mut notice = String::new();
         let mut notice_until = 0.0f32;
+        let mut gametext = String::new();
+        let mut gametext_key = String::new();
+        let mut gametext_until = 0.0f32;
+        let mut texts_seen = 0usize;
+        let mut text_kills_seen = 0u32;
         let mut prev_keys = (false, false, false, false);
         let mut enemy_hit_t = 0.0f32;
         let mut moving_actor = false;
@@ -1390,8 +1578,17 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
             let fr = frames;
             // Cooperative script scheduler: advance the virtual clock by the frame
             // time and let sleeping/waiting script instances run a bounded turn.
+            // The auto-test runs faster than real time (at least 100 ms of script
+            // time per frame) so scripted cutscenes and long sleeps complete
+            // within the fixed frame budget; --png-cutscene still captures the
+            // cutscene on its own frame.
             if let Some(eng) = engine.as_mut() {
-                eng.tick((dt * 1000.0) as i64);
+                let script_dt = if opts.auto {
+                    ((dt * 1000.0) as i64).max(100)
+                } else {
+                    (dt * 1000.0) as i64
+                };
+                eng.tick(script_dt);
                 while sched_seen < eng.sched_log.len() {
                     println!("[vm] {}", eng.sched_log[sched_seen]);
                     sched_seen += 1;
@@ -1402,53 +1599,89 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                         err_seen.push((i.entity.clone(), i.entry.clone()));
                     }
                 }
+                // Script-requested game text (`DisplayGameText`): resolve the
+                // GXT tag (level, then global), strip markup, show it for the
+                // GXT duration; `KillGameText` clears it.
+                while texts_seen < eng.host.texts.len() {
+                    let (t_ms, tag) = eng.host.texts[texts_seen].clone();
+                    texts_seen += 1;
+                    let (text, dur, key) = match gxt_lookup(gxt.as_ref(), global_gxt.as_ref(), &tag) {
+                        Some((t, d, k)) => (t, if d > 0 { d } else { 1500 }, k),
+                        None => {
+                            println!("[gametext] WARNING frame {fr}: GXT tag {tag} not found in level/global tables");
+                            (tag.clone(), 1500, tag.clone())
+                        }
+                    };
+                    gametext_key = format!("{tag} -> {key}");
+                    gametext = text;
+                    gametext_until = elapsed + dur as f32 / 1000.0;
+                    if opts.auto {
+                        println!("[gametext] frame {fr} t={t_ms}ms tag={tag} key={key} dur={dur}ms text={:?}", gametext);
+                    }
+                }
+                if eng.host.text_kills > text_kills_seen {
+                    let n = eng.host.text_kills - text_kills_seen;
+                    text_kills_seen = eng.host.text_kills;
+                    if opts.auto {
+                        println!("[gametext] frame {fr}: KillGameText x{n} cleared {gametext_key:?} at t={}ms", eng.host.time_ms);
+                    }
+                    gametext.clear();
+                    gametext_key.clear();
+                    gametext_until = 0.0;
+                }
                 // Script-requested audio: play the voice sample and show the
                 // subtitle for every new speech/stream entry.
                 while speech_seen < eng.host.speeches.len() {
                     let id = eng.host.speeches[speech_seen].0.clone();
                     let src = eng.host.speech_src.get(speech_seen).cloned().unwrap_or_default();
                     speech_seen += 1;
-                    play_script_speech(&id, &src, &speech, &scripted_bank, &voices, gxt.as_ref(), &mut notice, &mut notice_until, elapsed, opts.auto);
+                    play_script_speech(&id, &src, &mut sfx_map, &scripted_bank, &voices, gxt.as_ref(), global_gxt.as_ref(), &mut notice, &mut notice_until, elapsed, opts.auto);
                 }
                 while stream_seen < eng.host.streams.len() {
                     let id = eng.host.streams[stream_seen].clone();
                     let src = eng.host.stream_src.get(stream_seen).cloned().unwrap_or_default();
                     stream_seen += 1;
-                    play_script_speech(&id, &src, &speech, &scripted_bank, &voices, gxt.as_ref(), &mut notice, &mut notice_until, elapsed, opts.auto);
+                    play_script_speech(&id, &src, &mut sfx_map, &scripted_bank, &voices, gxt.as_ref(), global_gxt.as_ref(), &mut notice, &mut notice_until, elapsed, opts.auto);
                 }
                 while oneshot_seen < eng.host.sound_oneshots.len() {
                     let id = eng.host.sound_oneshots[oneshot_seen].clone();
+                    let src = eng.host.oneshot_src.get(oneshot_seen).cloned().unwrap_or_default();
                     oneshot_seen += 1;
-                    let mut mapped = false;
-                    if let (Some(map), Some(bank)) = (voices.as_ref(), scripted_bank.as_ref()) {
-                        if let Some(hit) = map.resolve(&id) {
-                            if hit.sample < bank.sample_count() {
-                                let played = bank.play_vol(hit.sample, 0.9, 0.0);
-                                mapped = true;
-                                if opts.auto {
-                                    println!(
-                                        "[audio] one-shot {id} -> Scripted.fsb sample {} tag {} ({} ms) (played={played})",
-                                        hit.sample, hit.tag, hit.duration_ms
-                                    );
+                    let mut routed = false;
+                    if let Some(map) = sfx_map.as_mut() {
+                        if let Some((idx, played)) = map.play(&id, 0.9, 0.0) {
+                            routed = true;
+                            if opts.auto {
+                                println!("[audio] one-shot {id} from {src} -> SFX {} sample {idx} (played={played})", map.label);
+                            }
+                        }
+                    }
+                    if !routed {
+                        if let Some(map) = voices.as_ref() {
+                            if let Some(hit) = map.resolve(&id) {
+                                match scripted_bank.as_ref() {
+                                    Some(bank) if hit.sample < bank.sample_count() => {
+                                        let played = bank.play_vol(hit.sample, 0.9, 0.0);
+                                        routed = true;
+                                        if opts.auto {
+                                            println!(
+                                                "[audio] one-shot {id} from {src} -> Scripted.fsb sample {} tag {} ({} ms) (played={played})",
+                                                hit.sample, hit.tag, hit.duration_ms
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        routed = true;
+                                        if opts.auto {
+                                            println!("[audio] one-shot {id} from {src} -> tag {} sample {} (muted)", hit.tag, hit.sample);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    if !mapped {
-                        if let Some(b) = speech.as_ref() {
-                            let n = b.sample_count();
-                            if n > 0 {
-                                let mut hsh: usize = 11;
-                                for c in id.bytes() {
-                                    hsh = hsh.wrapping_mul(31).wrapping_add(c as usize);
-                                }
-                                let idx = hsh % n;
-                                let played = b.play_vol(idx, 0.9, 0.0);
-                                if opts.auto {
-                                    println!("[audio] one-shot {id} -> speech bank fallback sample {idx}/{n} (played={played})");
-                                }
-                            }
-                        }
+                    if !routed && opts.auto {
+                        println!("[audio] one-shot {id} from {src} -> UNMAPPED (no SFX event, no Scripted tag)");
                     }
                 }
                 report_state(eng, &state_info, &mut last_state);
@@ -1470,17 +1703,20 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                 }
                 if let Some(m) = mls.as_ref() {
                     let new_boxes: Vec<(String, [f32; 3], [f32; 3])> = eng.host.box_triggers.iter().skip(box_seen).cloned().collect();
+                    let new_spheres: Vec<(String, [f32; 3], f32)> = eng.host.sphere_triggers.iter().skip(sphere_seen).cloned().collect();
+                    let escripts = eng.host.entity_scripts.clone();
+                    let mut new_objs: Vec<(usize, String)> = Vec::new();
                     for (name, mn, mx) in new_boxes {
                         let c = [(mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5];
-                        let script = m.scripts.iter().position(|s| {
-                            s.entity.eq_ignore_ascii_case(&name)
-                                && s.funcs.iter().any(|f| f.name.eq_ignore_ascii_case("onentertrigger"))
-                        });
+                        let script = trigger_script_for(m, &name, &escripts);
                         if let Some(k) = trigger_names.iter().position(|n| n.eq_ignore_ascii_case(&name)) {
                             triggers[k] = c;
                             trigger_boxes[k] = Some((mn, mx));
                             if trigger_scripts[k].is_none() {
                                 trigger_scripts[k] = script;
+                                if let Some(si) = script {
+                                    new_objs.push((si, name.clone()));
+                                }
                             }
                             goal_hit[k] = false;
                         } else {
@@ -1489,10 +1725,52 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                             trigger_boxes.push(Some((mn, mx)));
                             trigger_scripts.push(script);
                             goal_hit.push(false);
+                            if let Some(si) = script {
+                                new_objs.push((si, name.clone()));
+                            }
                         }
                         println!("[vm] box trigger from script now active: {name}");
                     }
+                    for (name, c, r) in new_spheres {
+                        let mn = [c[0] - r, c[1] - r, c[2] - r];
+                        let mx = [c[0] + r, c[1] + r, c[2] + r];
+                        let script = trigger_script_for(m, &name, &escripts);
+                        if let Some(k) = trigger_names.iter().position(|n| n.eq_ignore_ascii_case(&name)) {
+                            if trigger_scripts[k].is_none() {
+                                triggers[k] = c;
+                                trigger_boxes[k] = Some((mn, mx));
+                                trigger_scripts[k] = script;
+                                goal_hit[k] = false;
+                                if let Some(si) = script {
+                                    new_objs.push((si, name.clone()));
+                                }
+                            }
+                        } else {
+                            trigger_names.push(name.clone());
+                            triggers.push(c);
+                            trigger_boxes.push(Some((mn, mx)));
+                            trigger_scripts.push(script);
+                            goal_hit.push(false);
+                            if let Some(si) = script {
+                                new_objs.push((si, name.clone()));
+                            }
+                        }
+                        println!("[vm] sphere trigger from script now active: {name}");
+                    }
+                    for (si, name) in new_objs {
+                        let s = &m.scripts[si];
+                        if has_entry(s, "oncreate") {
+                            eng.max_steps = 500_000;
+                            let out = eng.run_trigger(&s.entity, "oncreate", &name);
+                            if let Some(o) = out {
+                                if o.error.is_some() {
+                                    println!("vm: {}::oncreate (trigger {}) stopped steps={} error={:?}", s.entity, name, o.steps, o.error);
+                                }
+                            }
+                        }
+                    }
                     box_seen = eng.host.box_triggers.len();
+                    sphere_seen = eng.host.sphere_triggers.len();
                 }
                 if opts.auto && eng.host.cutscene != cutscene_logged {
                     cutscene_logged = eng.host.cutscene;
@@ -1612,31 +1890,70 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                 // through its states (OnDeath, OnEnterTrigger, elevator GoUp,
                 // skip script). Virtual time moves 2 s so handlers settle.
                 if auto && title_override.is_none() {
-                    const TOUR: [(u32, &str, &str); 8] = [
+                    const TOUR_A01: [(u32, &str, &str); 8] = [
                         (176, "sobbingwoman(hunter)", "ondeath"),
                         (190, "triggerdoorlocked", "onentertrigger"),
                         (204, "triggersavepoint1", "onentertrigger"),
-                        (218, "real_asylum_elev", "goup"),
+                        (218, "buttoninsideelev(s)", "onusebyplayer"),
                         (232, "triggersavepoint2", "onentertrigger"),
                         (246, "triggersecucam", "onentertrigger"),
                         (260, "triggercarparkstart", "onentertrigger"),
                         (274, "triggerenteringtruck", "skipme"),
                     ];
+                    // A02: start triggers (shared genTrigger dispatcher), then a
+                    // reload at the House save point and one at the Basement save
+                    // point to exercise the other two lLevelState branches.
+                    const TOUR_A02: [(u32, &str, &str); 10] = [
+                        (176, "gentrigger@tClimbTut", "onentertrigger"),
+                        (186, "gentrigger@tDuckTut", "onentertrigger"),
+                        (196, "gentrigger@tHouseCutscene", "onentertrigger"),
+                        (210, "gentrigger@tExplainCrowbar", "onentertrigger"),
+                        (222, "@house", ""),
+                        (236, "gentrigger@tSearchableManager", "onentertrigger"),
+                        (248, "gentrigger@tStairCreak", "onentertrigger"),
+                        (260, "gentrigger@tBathroomBreak", "onentertrigger"),
+                        (272, "@basement", ""),
+                        (286, "gentrigger@tSyringe", "onentertrigger"),
+                    ];
+                    let TOUR: &[(u32, &str, &str)] = if level_code == "A02" { &TOUR_A02 } else { &TOUR_A01 };
                     if let Some(eng) = engine.as_mut() {
-                        for (tf, ent, ent_fn) in TOUR {
-                            if fr != tf {
-                                continue;
+                        // Pause the tour while a cutscene runs (radar tutorial in
+                        // A01): the scripted H_RADR1/2/3 texts and cutsceneend
+                        // need to play out before the level can end. Events that
+                        // become due while paused fire together afterwards.
+                        let mut in_cutscene = eng.host.cutscene;
+                        while tour_idx < TOUR.len() {
+                            let (tf, ent, ent_fn) = TOUR[tour_idx];
+                            if fr < tf || in_cutscene {
+                                break;
                             }
+                            tour_idx += 1;
                             if ent == "sobbingwoman(hunter)" && last_state.unwrap_or(0) != 0 {
                                 println!("[tour] frame {fr}: {ent} already dead (state {last_state:?}), event fired earlier");
                                 continue;
                             }
                             tour_done.push(ent);
                             eng.max_steps = 500_000;
-                            let out = eng.run_on(ent, ent_fn);
+                            let out = if let Some(obj) = ent.strip_prefix("gentrigger@") {
+                                eng.run_trigger("gentrigger", ent_fn, obj)
+                            } else if ent == "@house" || ent == "@basement" {
+                                if !eng.host.destroyed.iter().any(|x| x == "gen_save_point") {
+                                    eng.host.destroyed.push("gen_save_point".into());
+                                }
+                                if ent == "@basement" && !eng.host.destroyed.iter().any(|x| x == "gen_save_point01") {
+                                    eng.host.destroyed.push("gen_save_point01".into());
+                                }
+                                let lname = mls.as_ref().and_then(|m| level_script_idx.map(|li| m.scripts[li].entity.clone()));
+                                match lname {
+                                    Some(n) => eng.run_on(&n, "LoadFromSavePoint"),
+                                    None => None,
+                                }
+                            } else {
+                                eng.run_on(ent, ent_fn)
+                            };
                             let horizon = eng.host.time_ms + 2000;
                             eng.run_until(horizon, 6000);
-                            match out {
+                            match &out {
                                 Some(o) => println!(
                                     "[tour] frame {fr}: {}::{} steps={} finished={} waiting={} error={:?}",
                                     ent, ent_fn, o.steps, o.finished, o.waiting, o.error
@@ -1644,6 +1961,30 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                                 None => println!("[tour] frame {fr}: {}::{}: script not found in this level", ent, ent_fn),
                             }
                             report_state(eng, &state_info, &mut last_state);
+                            if ent == "buttoninsideelev(s)" {
+                                // First press calls the elevator down (Start ->
+                                // GoDown); let it finish so lButtonTutRemoved
+                                // becomes TRUE. The second press sends it up
+                                // (Start -> GoUp): LiftLoonie01 rides and GoUp
+                                // sets lLevelState := LeftElevator.
+                                eng.run_until(eng.host.time_ms + 14000, 80000);
+                                report_state(eng, &state_info, &mut last_state);
+                                let out2 = eng.run_on(ent, ent_fn);
+                                eng.run_until(eng.host.time_ms + 20000, 160000);
+                                match &out2 {
+                                    Some(o) => println!(
+                                        "[tour] frame {fr}: {}::{} second press steps={} finished={} waiting={} error={:?}",
+                                        ent, ent_fn, o.steps, o.finished, o.waiting, o.error
+                                    ),
+                                    None => {}
+                                }
+                                report_state(eng, &state_info, &mut last_state);
+                            }
+                            // A tour event may start a cutscene: let it play out
+                            // on the following frames before firing later events.
+                            if eng.host.cutscene {
+                                in_cutscene = true;
+                            }
                         }
                     }
                 }
@@ -1678,7 +2019,8 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                             let nr = eng.host.removed.len();
                             let nd = eng.host.destroyed.len();
                             let ni = eng.instances.len();
-                            let out = eng.run_on(&entity, &entry).unwrap_or_default();
+                            let trig_name = trigger_names[ti].clone();
+                            let out = eng.run_trigger(&entity, &entry, &trig_name).unwrap_or_default();
                             let new_goals = &eng.host.goals[ng..];
                             let new_removed = &eng.host.removed[nr..];
                             let new_destroyed = &eng.host.destroyed[nd..];
@@ -1726,12 +2068,6 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                         }
                         notice = format!("CHECKPOINT: {}", goal_texts.get(goal_idx).map(|s| s.as_str()).unwrap_or("GOAL UPDATED"));
                         notice_until = elapsed + 3.5;
-                        if let Some(sp) = &speech {
-                            let n = sp.sample_count();
-                            if n > 0 {
-                                sp.play_vol(goal_idx % n, 1.0, 0.0);
-                            }
-                        }
                     }
                 }
                 let e_down = kd(0x45, fr);
@@ -2384,7 +2720,7 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
             // Per-entity posing: each hunter uses its own state clip, all other
             // skinned entities keep the level idle loop.
             {
-                let enemy_skinned: Vec<usize> = enemies.iter().map(|e| e.skinned_idx).collect();
+                let enemy_skinned: Vec<usize> = enemies.iter().filter_map(|e| e.skinned_idx).collect();
                 if let Some(c) = &clip {
                     for si in 0..b.scene.skinned.len() {
                         if !enemy_skinned.contains(&si) {
@@ -2404,8 +2740,8 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                         ANIM_DEAD => death_clip.as_ref().map(|c| (c, (elapsed - en.anim_start).min(c.duration))),
                         _ => clip.as_ref().map(|c| (c, elapsed)),
                     };
-                    if let Some((c, t)) = pose {
-                        scene::update_skinned(&mut b.scene, en.skinned_idx, Some((c, t)));
+                    if let (Some(si), Some((c, t))) = (en.skinned_idx, pose) {
+                        scene::update_skinned(&mut b.scene, si, Some((c, t)));
                     }
                 }
             }
@@ -2457,6 +2793,18 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                     let nx = ((w as i32 - nw) / 2).max(40);
                     hud::draw_text_shadow(&mut frame, nx, oy - 12 * hs, hs, &truncate(&notice, 50), [255, 255, 255]);
                 }
+                if elapsed < gametext_until && !gametext.is_empty() {
+                    let max_chars = (((w as i32 - 96) / (6 * hs)).max(24)) as usize;
+                    let lines = wrap_text(&gametext, max_chars);
+                    let line_h = 12 * hs;
+                    let total = (lines.len() as i32 - 1) * line_h;
+                    let gy = (h as i32 * 62 / 100) - total / 2;
+                    for (li, line) in lines.iter().enumerate() {
+                        let lw = hud::text_width(line, hs);
+                        let lx = ((w as i32 - lw) / 2).max(8);
+                        hud::draw_text_shadow(&mut frame, lx, gy + li as i32 * line_h, hs, line, [255, 250, 220]);
+                    }
+                }
                 let help = "WASD MOVE  ARROWS LOOK  E DOOR  F ATTACK/EXECUTE  F5 SAVE  F9 LOAD  SHIFT RUN  ESC QUIT";
                 let help_scale = if w >= 1000 { hs } else { 1 };
                 let hy = h as i32 - 7 * help_scale - 6;
@@ -2471,7 +2819,7 @@ fn play_level(bsp: &str, opts: &Opts, title_override: Option<&str>) -> Result<()
                 e.host.cutscene && (!e.host.cutscene_cam_pos.is_empty() || e.host.script_cam_pos.is_some())
             });
             if let Some(out) = &opts.png {
-                if opts.png_cutscene && !cutscene_png_done && cutscene_cam_now && cutscene_frames >= 2 {
+                if opts.png_cutscene && !cutscene_png_done && cutscene_cam_now && cutscene_frames >= 2 && !gametext.is_empty() && elapsed < gametext_until {
                     png::write_rgba_file(Path::new(out), w, h, &frame.rgba)?;
                     println!(
                         "wrote {out} ({w}x{h}) frame {fr} [cutscene camera pos=({:.2},{:.2},{:.2}) yaw={:.1} pitch={:.1} fov={:.1}]",

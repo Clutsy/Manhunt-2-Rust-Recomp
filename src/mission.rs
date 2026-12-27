@@ -163,7 +163,52 @@ pub fn goals(level_dir: &Path, level_name: &str) -> Vec<(String, String)> {
         (n, rest[digits.len()..].to_string())
     }
     list.sort_by_key(|(k, _)| key(k));
-    list.into_iter().map(|(k, v)| (k, clean_markup(&v))).collect()
+    list.into_iter().map(|(k, v)| (k, clean_game_text(&v))).collect()
+}
+
+/// GXT text for display: replace `~ACTION_*~` tokens with the PC key names
+/// and drop colour/layout tokens (`~red~`, `~colour~`, `~circle~`, ...).
+pub fn clean_game_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut tag = String::new();
+    let mut in_tag = false;
+    for c in text.chars() {
+        if c == '~' {
+            if in_tag {
+                let key = match tag.to_ascii_uppercase().as_str() {
+                    "ACTION_MOVE_FORWARD" => "W",
+                    "ACTION_MOVE_BACKWARDS" | "ACTION_MOVE_BACK" => "S",
+                    "ACTION_MOVE_LEFT" => "A",
+                    "ACTION_MOVE_RIGHT" => "D",
+                    "ACTION_RUN" | "ACTION_SPRINT" => "SHIFT",
+                    "ACTION_SNEAK" | "ACTION_CRAWL" => "CTRL",
+                    "ACTION_USE" | "ACTION_CLIMB" | "ACTION_PICKUP" => "E",
+                    "ACTION_PUNCH" => "LMB",
+                    "ACTION_LOCKON" => "RMB",
+                    "ACTION_EXECUTE" => "F",
+                    "ACTION_JUMP" | "ACTION_BLOCK" | "ACTION_WALLSQUASH" => "SPACE",
+                    "ACTION_DROP" => "Q",
+                    "ACTION_LOOKAROUND" => "MOUSE",
+                    "ACTION_MENU" => "ESC",
+                    "ACTION_GRAPPLE" | "ACTION_GRAPPLE_BLOCK" => "RMB",
+                    "ACTION_PEEKL" | "ACTION_PEEKR" => "Q/E",
+                    "ACTION_INVENT_SWAP" => "TAB",
+                    "NBSP" => " ",
+                    _ => "",
+                };
+                out.push_str(key);
+                tag.clear();
+                in_tag = false;
+            } else {
+                in_tag = true;
+            }
+        } else if in_tag {
+            tag.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Mission text table (`<Level>.gxt`) entries for objectives/subtitles.

@@ -191,6 +191,11 @@ pub struct GameHost {
     /// `IsGameTextDisplaying` is true while `time_ms < text_until_ms`.
     pub text_ms: i64,
     pub text_until_ms: i64,
+    /// `KillGameText` count: each call clears the current game text.
+    pub text_kills: u32,
+    /// GXT display durations by upper-case tag (level + global tables);
+    /// `DisplayGameText` uses them for `IsGameTextDisplaying`.
+    pub gxt_durations: HashMap<String, i64>,
     /// `IsFrisbeeSpeechCompleted` is true when `time_ms >= speech_done_ms`.
     pub speech_done_ms: i64,
     pub speech_ms: i64,
@@ -243,6 +248,9 @@ pub struct GameHost {
     pub ai_done_goals: HashSet<String>,
     /// Hunter entity -> idle/patrol settings.
     pub ai_patrol: HashMap<String, AiPatrol>,
+    /// `SetEntityScriptsFromEntity(source, target)`: target entity -> the
+    /// entity whose scripts it shares (all names lower-case).
+    pub entity_scripts: HashMap<String, String>,
     /// Cutscene state from the script commands (`CutSceneStart`/`End`):
     /// camera keyframes `(time s, pos)`, look-at keys, FOV, start time.
     pub cutscene: bool,
@@ -292,6 +300,11 @@ pub struct GameHost {
     /// `mover_end_ms`, then 0 (stopped) again.
     pub mover_start_ms: i64,
     pub mover_end_ms: i64,
+    /// Mover (elevator) motion model: entity name, start position and target
+    /// vector (`SetMoverIdlePosition`); `GetEntityPosition` interpolates.
+    pub mover_entity: String,
+    pub mover_from: [f32; 3],
+    pub mover_target: Option<[f32; 3]>,
     pub deactivated_saves: Vec<String>,
     pub script_removed: bool,
     pub script_killed: bool,
@@ -317,6 +330,8 @@ impl GameHost {
             texts: Vec::new(),
             text_ms: 1500,
             text_until_ms: 0,
+            text_kills: 0,
+            gxt_durations: HashMap::new(),
             speech_done_ms: 0,
             speech_ms: 400,
             speeches: Vec::new(),
@@ -349,6 +364,7 @@ impl GameHost {
             ai_goals: HashMap::new(),
             ai_done_goals: HashSet::new(),
             ai_patrol: HashMap::new(),
+            entity_scripts: HashMap::new(),
             cutscene: false,
             cutscene_start_ms: 0,
             cutscene_cam_pos: Vec::new(),
@@ -383,6 +399,9 @@ impl GameHost {
             score_screen: None,
             mover_start_ms: 0,
             mover_end_ms: 0,
+            mover_entity: String::new(),
+            mover_from: [0.0; 3],
+            mover_target: None,
             deactivated_saves: Vec::new(),
             script_removed: false,
             script_killed: false,
@@ -766,7 +785,8 @@ pub fn returns_value(name: &str) -> Option<bool> {
         | "killthisscript" | "frisbeespeechplay" | "frisbeespeechstop" | "runscript"
         | "setdoorstate" | "showentity" | "hideentity" | "unlockentity" | "lockentity"
         | "unfreezeentity" | "setnextlevelbyname" | "setmaxscoreforlevel"
-        | "deactivatesavepoint" | "setvector" | "getentityposition"
+        | "deactivatesavepoint" | "setvector" | "getentityposition" | "getentityview"
+        | "getdropposforplayerpickups"
         | "playscriptaudiostreamauto" | "playscriptaudiostreamfromentityauto"
         | "endscriptaudiostream" | "setcolourramp" | "enableaction" | "fakehunterdestroyall"
         | "setmaxnumberofrats" | "switchlitteron" | "setqtmbaseprobability"
@@ -783,7 +803,8 @@ pub fn returns_value(name: &str) -> Option<bool> {
         | "moventity" | "moveentity" | "setpedorientation" | "cutscenestart" | "cutsceneend"
         | "setmoverstate" | "unfreezeentity2" | "playaudioloopedfromentity" | "switchlightoff"
         | "switchlighton" | "registernonexecutablehunterinlevel" | "sethuntermute"
-        |         "stringcopy" | "setcurrentlod" | "aiaddentity" | "aiaddsubpackforleader"
+        | "stringcopy" | "substr" | "stringcat" | "setcurrentlod" | "aiaddentity"
+        | "aiaddsubpackforleader"
         | "aiaddgoalforsubpack" | "moveentity" | "setdamage" | "setslidedoorspeed"
         | "setswitchstate" | "togglehudflag" | "sethuntermeleettraits" | "setcameraview"
         | "setcameraposition" | "setzoomlerp" | "setshowhudincutscene" | "cutscenestart"
@@ -822,11 +843,11 @@ pub fn command_arity(name: &str) -> Option<usize> {
         | "frisbeespeechisfinished" | "switchlightoff" | "switchlighton"
         | "aideletegoaldefinition" | "aientityalwaysenabled" | "aigethunterlastnodename"
         | "aiignoreentityifdead" | "aiisidle" | "aisetleaderinvisible"
-        | "cutscenecamerasethandycam" | "endaudiolooped" | "getentityposition"
+        | "cutscenecamerasethandycam" | "endaudiolooped"
         | "getlastitempickedup" | "getpedorientation" | "isentitydying" | "ishunterinshadow"
         | "killentity" | "killentitywithoutanim" | "playdirectorspeechplaceholder"
         | "playerplayfullbodyanim" | "radarpositionclearentity" | "setplayerheading"
-        | "setplayerjumpflag" | "aientitygohomeifidle" | "enablejumpattacks" | "getentityview"
+        | "setplayerjumpflag" | "aientitygohomeifidle" | "enablejumpattacks"
         | "setambientaudiotrack" | "setplayercontrollable" | "setqtmdeadbodyprobabilitymodifier"
         | "setqtmlength" | "setqtmpresses" | "setqtmsoundprobabilitymodifier"
         | "setqtmstaminaprobabilitymodifier" | "setscriptaudiostreamocclusion" | "showtriggers"
@@ -850,6 +871,7 @@ pub fn command_arity(name: &str) -> Option<usize> {
         | "setspotlighttarget" | "setspotlighttransitiontime" | "setstreamlipsyncspeaker"
         | "setswitchstate" | "triggeraddentityclass" | "triggerremoveentityclass"
         | "triggersavepoint" | "attachtoentity" | "getdropposforplayerpickups"
+        | "getentityposition" | "getentityview"
         | "ainumberinsubpack" | "ailookatentity" | "aientitycancelanim"
         | "aientityignoredeadbodies" | "airemovehunterfromleadersubpack" | "aisetentitycrouch"
         | "aitriggersound" | "aitriggersoundnoradar" | "additemtoinventory"
@@ -902,7 +924,7 @@ const ACCEPTED_NOOPS: &[&str] = &[
     "aidefinegoalhuntenemy", "cutscenecamerasetfov", "cutscenecamerasettarget",
     "cutscenecamerasetroll", "cutscenecameraset", "aisetidlehomenode", "cutscenecamerasethandycam", "aisetidlepatrolstop", "aicutsceneentityenable",
     "aicutsceneallentitiesenable", "cancelhuntercutsceneanim",
-    "sethuntermeleetraits", "setentityscriptsfromentity", "setentityscriptsfromentity",
+    "sethuntermeleetraits",
     "aisetsubpackcombattype", "playerdropbody", "playerignorethisentity",
     "playscriptaudiostreamfromentityautolooped", "playscriptaudiostreamfromposautolooped",
     "endaudiolooped", "sethunterrunspeed", "setstreamlipsyncspeaker", "cutscenestart",
@@ -914,12 +936,44 @@ const ACCEPTED_NOOPS: &[&str] = &[
     "aiignoreentityifdead", "aidefinegoalgotonode", "ailookatentity", "aiaddleaderenemy",
     "playaudiooneshotfromentity",
     "setshowhudincutscene", "setdamage", "setslidedoorspeed", "setswitchstate",
-    "togglehudflag", "sethuntermeleettraits", "attachtoentity", "killgametext",
+    "togglehudflag", "sethuntermeleettraits", "attachtoentity",
     "playerplayfullbodyanim", "triggeraddentityclass", "triggerremoveentityclass",
-    "setentityscriptsfromentity", "playaudioloopedfromentity",
+    "playaudioloopedfromentity",
 ];
 
 impl GameHost {
+    /// Entity position for `GetEntityPosition`: seeded map (case-insensitive)
+    /// plus the animated mover (elevator) while a target is known.
+    fn entity_pos(&self, n: &str) -> [f32; 3] {
+        let base = self
+            .positions
+            .get(n)
+            .or_else(|| self.positions.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v))
+            .copied()
+            .unwrap_or([0.0; 3]);
+        if !self.mover_entity.is_empty() && self.mover_entity.eq_ignore_ascii_case(n) {
+            if let Some(t) = self.mover_target {
+                if self.mover_end_ms > self.mover_start_ms {
+                    if self.time_ms >= self.mover_end_ms {
+                        return t;
+                    }
+                    if self.time_ms <= self.mover_start_ms {
+                        return self.mover_from;
+                    }
+                    let f = ((self.time_ms - self.mover_start_ms) as f32
+                        / (self.mover_end_ms - self.mover_start_ms) as f32)
+                        .clamp(0.0, 1.0);
+                    return [
+                        self.mover_from[0] + (t[0] - self.mover_from[0]) * f,
+                        self.mover_from[1] + (t[1] - self.mover_from[1]) * f,
+                        self.mover_from[2] + (t[2] - self.mover_from[2]) * f,
+                    ];
+                }
+            }
+        }
+        base
+    }
+
     /// Run one script command. Returns the value pushed on the stack and
     /// appends memory writes to `writes` (space, offset, bytes).
     pub fn call(
@@ -960,8 +1014,18 @@ impl GameHost {
             "displaygametext" => {
                 let t = arg_name(args, 0);
                 self.texts.push((self.time_ms, t.clone()));
+                // Real display time from the GXT table (level/global loaded by
+                // the host); 0 or missing keys keep the 1500 ms default.
+                let dur = self.gxt_durations.get(&t.to_ascii_uppercase()).copied().unwrap_or(0);
+                self.text_ms = if dur > 0 { dur } else { 1500 };
                 self.text_until_ms = self.time_ms + self.text_ms;
-                self.log(format!("text: {t}"));
+                self.log(format!("text: {t} ({dur} ms)"));
+                Val::num(1)
+            }
+            "killgametext" => {
+                self.text_until_ms = self.time_ms;
+                self.text_kills += 1;
+                self.log("text cleared".into());
                 Val::num(1)
             }
             "isgametextdisplaying" => Val::num((self.time_ms < self.text_until_ms) as i32),
@@ -984,9 +1048,44 @@ impl GameHost {
                 Val::num(1)
             }
             "movemovertoidleposition" => {
+                let n = self.name_of(&arg(args, 0));
+                self.mover_from = self.entity_pos(&n);
+                self.mover_entity = n;
                 self.mover_start_ms = self.time_ms + 50;
                 self.mover_end_ms = self.time_ms + 1150;
                 self.log("mover: moving to idle position".into());
+                Val::num(1)
+            }
+            "setmoveridleposition" => {
+                let n = self.name_of(&arg(args, 0));
+                if let Some(Val::Ptr { space, off, .. }) = args.get(1) {
+                    if let Some(v) = self.vectors.get(&(*space, *off)).copied() {
+                        self.mover_entity = n;
+                        self.mover_target = Some(v);
+                        self.log(format!("mover idle position: {:.2},{:.2},{:.2}", v[0], v[1], v[2]));
+                    }
+                }
+                Val::num(1)
+            }
+            "setmoverstate" => {
+                // MOVER_STOPPED = 0, MOVER_FORWARD = 1 (BACKWARD = 2).
+                let n = self.name_of(&arg(args, 0));
+                let st = arg(args, 1).as_i32();
+                if st == 0 {
+                    if let Some(t) = self.mover_target {
+                        self.positions.insert(n.clone(), t);
+                    }
+                    self.mover_entity = n;
+                    self.mover_start_ms = self.time_ms;
+                    self.mover_end_ms = self.time_ms;
+                    self.log("mover: stopped".into());
+                } else {
+                    self.mover_from = self.entity_pos(&n);
+                    self.mover_entity = n;
+                    self.mover_start_ms = self.time_ms;
+                    self.mover_end_ms = self.time_ms + 1500;
+                    self.log(format!("mover: state {st}"));
+                }
                 Val::num(1)
             }
             "getmoverstate" => {
@@ -999,7 +1098,6 @@ impl GameHost {
                 };
                 Val::num(st)
             }
-            "setmoverstate" | "setmoveridleposition" => Val::num(1),
             "setzoomlerp" => {
                 self.zoom_lerp = Some((arg(args, 0).as_f32(), arg(args, 1).as_f32(), arg(args, 2).as_f32()));
                 self.log("zoom lerp set".into());
@@ -1013,6 +1111,13 @@ impl GameHost {
             }
             "getentity" => {
                 let n = arg_name(args, 0);
+                // Destroyed/removed objects answer nil (0), like the original
+                // engine: scripts test GetEntity(name) = nil / <> nil.
+                if self.destroyed.iter().any(|x| x.eq_ignore_ascii_case(&n))
+                    || self.removed.iter().any(|x| x.eq_ignore_ascii_case(&n))
+                {
+                    return Val::num(0);
+                }
                 let h = self.handle(&n);
                 Val::Num(h)
             }
@@ -1022,7 +1127,13 @@ impl GameHost {
             }
             "getplayer" => Val::num(1),
             "isentityalive" => {
-                let n = self.name_of(&arg(args, 0));
+                let v = arg(args, 0);
+                // GetEntity of a removed/killed entity returns nil (0);
+                // IsEntityAlive(nil) is false, like the original engine.
+                if matches!(v, Val::Num(0)) {
+                    return Val::num(0);
+                }
+                let n = self.name_of(&v);
                 Val::num((!self.dead.contains(&n)) as i32)
             }
             "isnameditemininventory" => {
@@ -1109,6 +1220,63 @@ impl GameHost {
                     self.log(format!("stringcopy -> {src}"));
                 }
                 Val::num(0)
+            }
+            "substr" => {
+                // SubStr(dst, src, start, count): character substring (0-based).
+                let src = match args.get(1) {
+                    Some(Val::Str(s)) => s.clone(),
+                    Some(Val::StrRef { text, .. }) => text.clone(),
+                    _ => String::new(),
+                };
+                let start = arg(args, 2).as_i32();
+                let count = arg(args, 3).as_i32();
+                let bytes = src.as_bytes();
+                let out = if start < 0 || count <= 0 || start as usize >= bytes.len() {
+                    String::new()
+                } else {
+                    let s = start as usize;
+                    let e = (s + count as usize).min(bytes.len());
+                    crate::binio::decode_cp1252(&bytes[s..e])
+                };
+                if let Some(Val::StrRef { space, kind, off, size, .. }) = args.get(0) {
+                    let max = *size as usize;
+                    let mut b: Vec<u8> = out.bytes().take(max.saturating_sub(1)).collect();
+                    b.push(0);
+                    writes.push((*space, *kind, *off, b));
+                    self.log(format!("substr -> {out}"));
+                }
+                Val::num(0)
+            }
+            "stringcat" => {
+                // StringCat(dst, a, b): concatenate two strings into dst.
+                let a = match args.get(1) {
+                    Some(Val::Str(s)) => s.clone(),
+                    Some(Val::StrRef { text, .. }) => text.clone(),
+                    _ => String::new(),
+                };
+                let b = match args.get(2) {
+                    Some(Val::Str(s)) => s.clone(),
+                    Some(Val::StrRef { text, .. }) => text.clone(),
+                    _ => String::new(),
+                };
+                let out = format!("{a}{b}");
+                if let Some(Val::StrRef { space, kind, off, size, .. }) = args.get(0) {
+                    let max = *size as usize;
+                    let mut b: Vec<u8> = out.bytes().take(max.saturating_sub(1)).collect();
+                    b.push(0);
+                    writes.push((*space, *kind, *off, b));
+                    self.log(format!("stringcat -> {out}"));
+                }
+                Val::num(0)
+            }
+            "setentityscriptsfromentity" => {
+                // SetEntityScriptsFromEntity(source, target): the target entity
+                // runs the same entity scripts as the source.
+                let source = self.name_of(&arg(args, 0));
+                let target = self.name_of(&arg(args, 1));
+                self.entity_scripts.insert(target.clone(), source.clone());
+                self.log(format!("entity scripts: {target} -> {source}"));
+                Val::num(1)
             }
             "randnum" => {
                 let n = arg(args, 0).as_i32();
@@ -1226,10 +1394,12 @@ impl GameHost {
             }
             "isplayerpositionknown" => Val::num(self.player_known as i32),
             "isexecutioninprogress" => Val::num(self.execution_in_progress as i32),
-            "getentityposition" => {
-                // GetEntityPosition(entity, ptr): writes x, y, z floats.
+            "getentityposition" | "getentityview" | "getdropposforplayerpickups" => {
+                // Source `pos := GetEntityPosition(entity)` compiles to
+                // GetEntityPosition(entity, &pos): void, writes x, y, z floats
+                // through the hidden destination pointer.
                 let n = self.name_of(&arg(args, 0));
-                let pos = self.positions.get(&n).copied().unwrap_or([0.0, 0.0, 0.0]);
+                let pos = self.entity_pos(&n);
                 if let Some(Val::Ptr { space, kind, off }) = args.get(1) {
                     self.vectors.insert((*space, *off), pos);
                     let mut b = Vec::with_capacity(12);
@@ -1323,20 +1493,29 @@ impl GameHost {
                 Val::num(1)
             }
             "cutscenestart" => {
+                // Camera keys may be set before CutSceneStart (A02 HouseCutscene)
+                // or after it (A01 FenceFlashback): keep them and only reset the
+                // camera in CutsceneCameraInit / CutSceneEnd.
                 self.cutscene = true;
                 self.cutscene_start_ms = self.time_ms;
+                self.log("cutscene start".into());
+                Val::num(1)
+            }
+            "cutsceneend" => {
+                self.cutscene = false;
                 self.cutscene_cam_pos.clear();
                 self.cutscene_cam_target.clear();
                 self.cutscene_fov = None;
                 self.script_cam_pos = None;
                 self.script_cam_view = None;
                 self.zoom_lerp = None;
-                self.log("cutscene start".into());
+                self.log("cutscene end".into());
                 Val::num(1)
             }
-            "cutsceneend" => {
-                self.cutscene = false;
-                self.log("cutscene end".into());
+            "cutscenecamerainit" => {
+                self.cutscene_cam_pos.clear();
+                self.cutscene_cam_target.clear();
+                self.cutscene_fov = None;
                 Val::num(1)
             }
             "cutscenecamerasetpos" => {
@@ -2413,6 +2592,9 @@ struct Task<'a> {
     wait_fp: u64,
     /// Key of the persistent instance (lower-case entity name), if any.
     persistent: Option<String>,
+    /// Object name for per-object script instances (`this` / GetEntityName):
+    /// triggers and shared entity scripts like A02 genTrigger.
+    entity_override: Option<String>,
     outcome: RunOutcome,
 }
 
@@ -2463,6 +2645,8 @@ impl<'a> ScriptEngine<'a> {
                 texts: Vec::new(),
                 text_ms: 1500,
                 text_until_ms: 0,
+                text_kills: 0,
+                gxt_durations: HashMap::new(),
                 speech_done_ms: 0,
                 speech_ms: 400,
                 speeches: Vec::new(),
@@ -2495,6 +2679,7 @@ impl<'a> ScriptEngine<'a> {
                 ai_goals: HashMap::new(),
                 ai_done_goals: HashSet::new(),
                 ai_patrol: HashMap::new(),
+                entity_scripts: HashMap::new(),
                 cutscene: false,
                 cutscene_start_ms: 0,
                 cutscene_cam_pos: Vec::new(),
@@ -2529,6 +2714,9 @@ impl<'a> ScriptEngine<'a> {
                 score_screen: None,
                 mover_start_ms: 0,
                 mover_end_ms: 0,
+                mover_entity: String::new(),
+                mover_from: [0.0; 3],
+                mover_target: None,
                 deactivated_saves: Vec::new(),
                 script_removed: false,
                 script_killed: false,
@@ -2605,6 +2793,7 @@ impl<'a> ScriptEngine<'a> {
             wake: None,
             wait_fp: 0,
             persistent,
+            entity_override: None,
             outcome,
         });
         Some(self.tasks.len() - 1)
@@ -2639,7 +2828,10 @@ impl<'a> ScriptEngine<'a> {
             // Each turn belongs to one instance: `this` must resolve to its
             // script entity even while other instances run between turns.
             let sc = &mls.scripts[t.si];
-            host.entity = sc.entity.to_ascii_lowercase();
+            host.entity = t
+                .entity_override
+                .clone()
+                .unwrap_or_else(|| sc.entity.to_ascii_lowercase());
             host.script = sc.name.clone();
             host.entry = t.entry.clone();
             // The levelscript addresses the shared level variables through its
@@ -2935,6 +3127,62 @@ impl<'a> ScriptEngine<'a> {
             }
             None => match self.new_task(si, &entry_name, 0, true, Some(key)) {
                 Some(i) => i,
+                None => return Some(RunOutcome { error: Some("instance limit".into()), ..RunOutcome::default() }),
+            },
+        };
+        self.drive_rounds(None, 500);
+        Some(self.tasks[idx].outcome.clone())
+    }
+
+    /// Run an event on a per-object instance of a script chunk. Several level
+    /// objects can share one chunk (A02: every trigger uses `genTrigger`), each
+    /// with its own variables and `this` / GetEntityName(this) = object name.
+    pub fn run_trigger(&mut self, selector: &str, entry: &str, object: &str) -> Option<RunOutcome> {
+        let si = self.find_script(selector)?;
+        let script_entity = self.mls.scripts[si].entity.clone();
+        let Some(entry_name) = self.find_entry(si, entry) else {
+            return Some(RunOutcome {
+                error: Some(format!("entry {entry:?} not found in script {script_entity}")),
+                ..RunOutcome::default()
+            });
+        };
+        // Keep the original case for `this`/GetEntityName: scripts compare
+        // `self = 'tClimbTut'` with case-sensitive strings. The task key stays
+        // lower-case.
+        let obj_key = object.to_ascii_lowercase();
+        let key = if script_entity.eq_ignore_ascii_case(object) {
+            script_entity.to_ascii_lowercase()
+        } else {
+            format!("{}@{}", script_entity.to_ascii_lowercase(), obj_key)
+        };
+        let existing = self.tasks.iter().position(|t| t.persistent.as_deref() == Some(key.as_str()));
+        let idx = match existing {
+            Some(i) => {
+                if self.tasks[i].state != TaskState::Finished {
+                    return Some(self.tasks[i].outcome.clone());
+                }
+                let begun = {
+                    let Self { tasks, host, .. } = self;
+                    tasks[i].vm.begin(&entry_name, host, false)
+                };
+                if let Err(e) = begun {
+                    self.tasks[i].outcome = RunOutcome { error: Some(e), ..Default::default() };
+                    self.tasks[i].state = TaskState::Finished;
+                    self.sync_instances();
+                    return Some(self.tasks[i].outcome.clone());
+                }
+                self.tasks[i].entry = entry_name;
+                self.tasks[i].state = TaskState::Runnable;
+                self.tasks[i].wake = None;
+                self.tasks[i].wait_fp = 0;
+                self.tasks[i].outcome = RunOutcome::default();
+                i
+            }
+            None => match self.new_task(si, &entry_name, 0, true, Some(key)) {
+                Some(i) => {
+                    self.tasks[i].entity_override = Some(object.to_string());
+                    i
+                }
                 None => return Some(RunOutcome { error: Some("instance limit".into()), ..RunOutcome::default() }),
             },
         };
@@ -3417,6 +3665,80 @@ mod tests {
         let (host, _, _) = run_mini(&words, b"hello\0");
         assert_eq!(host.level_strings.get(&0x40).map(|s| s.as_str()), Some("hello"));
         assert_eq!(host.level_strings.get(&0x50).map(|s| s.as_str()), Some("hello"));
+    }
+
+    #[test]
+    fn substr_stringcat_and_entity_scripts() {
+        assert_eq!(returns_value("SubStr"), Some(false));
+        assert_eq!(returns_value("StringCat"), Some(false));
+        assert_eq!(returns_value("SetEntityScriptsFromEntity"), Some(false));
+
+        let s = mini(&[], b"");
+        let mut host = GameHost::new(s);
+        let dst = |off| Val::StrRef { space: 4, kind: 4, off, size: 32, text: String::new() };
+
+        // SubStr(level +0x40, 'Searchable01_(O)', 11, 6) -> "1_(O)"
+        let mut w = Vec::new();
+        host.call(
+            0,
+            "SubStr",
+            &[
+                dst(0x40),
+                Val::Str("Searchable01_(O)".into()),
+                Val::Num(11),
+                Val::Num(6),
+            ],
+            &mut w,
+        );
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].0, w[0].1, w[0].2), (4, 4, 0x40));
+        assert_eq!(&w[0].3[..], b"1_(O)\0");
+
+        // StringCat(level +0x50, 'TrigC', '1_(O)') -> "TrigC1_(O)"
+        w.clear();
+        host.call(
+            0,
+            "StringCat",
+            &[
+                dst(0x50),
+                Val::Str("TrigC".into()),
+                Val::Str("1_(O)".into()),
+            ],
+            &mut w,
+        );
+        assert_eq!(w.len(), 1);
+        assert_eq!(&w[0].3[..], b"TrigC1_(O)\0");
+
+        // Negative start / zero count -> empty string (NUL only).
+        w.clear();
+        host.call(
+            0,
+            "SubStr",
+            &[
+                dst(0x60),
+                Val::Str("Searchable01_(O)".into()),
+                Val::Num(u32::MAX), // -1 as i32
+                Val::Num(6),
+            ],
+            &mut w,
+        );
+        assert_eq!(&w[0].3[..], b"\0");
+
+        // SetEntityScriptsFromEntity('Trig1_(O)', 'TrigC1_(O)')
+        w.clear();
+        host.call(
+            0,
+            "SetEntityScriptsFromEntity",
+            &[
+                Val::Str("Trig1_(O)".into()),
+                Val::Str("TrigC1_(O)".into()),
+            ],
+            &mut w,
+        );
+        assert_eq!(
+            host.entity_scripts.get("trigc1_(o)").map(|s| s.as_str()),
+            Some("trig1_(o)")
+        );
     }
 
     #[test]

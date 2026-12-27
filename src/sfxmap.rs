@@ -25,7 +25,6 @@ use crate::fsb::FsbBank;
 /// Offset of the sound-definition reference inside an FEV1 event record.
 const EVENT_DEF_OFFSET: usize = 136;
 
-#[derive(Debug, Clone)]
 pub struct SfxMap {
     pub label: String,
     /// Upper-case event name -> FSB sample indices of its sound definition.
