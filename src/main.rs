@@ -1,7 +1,6 @@
 //! `mh2recomp` command line tool.
 
-use manhunt2_recomp::{bsp, fsb, glg, gxt, ifp, mdl, pe, png, recomp, scan, script, tex};
-use std::io::Read;
+use manhunt2_recomp::{bik, bsp, col, fsb, glg, grf, gxt, ifp, mdl, mission, mls, pe, png, recomp, scan, script, tex};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -21,7 +20,14 @@ USAGE:
   mh2recomp mdl <file.mdl> obj <out.obj> [entry_index] [--raw]
   mh2recomp ifp <file.ifp>             list animations and tracks
   mh2recomp bsp <file.bsp>             DLRW container report
-  mh2recomp fsb <file.fsb>             FSB3/FSB4 bank header and sample names
+  mh2recomp fsb <file.fsb>             FSB3/FSB4 bank: samples, codec, frequency, size
+  mh2recomp fsb <file.fsb> wav <index|name> <out.wav>  decode a sample (IMA ADPCM) to WAV
+  mh2recomp mission <level_dir>        level setup from resource1.glg (player, fog, weather) + goals
+  mh2recomp levels <game_dir>          ordered level list from the global init script
+  mh2recomp mls <file.mls>             compiled mission scripts: scripts, functions, goals, states
+  mh2recomp bik <file.bik>             Bink video header (size, frames, fps); codec not decoded
+  mh2recomp col <collisions_pc.col>    collision class entries: names, bounding spheres, vertices
+  mh2recomp grf <mapai_pc.grf>         AI navigation graph header + named graph points
   mh2recomp exe <Manhunt2.exe> [--imports]  PE sections, imports, function inventory
   mh2recomp recomp                     progress of the Rust recompilation
 "
@@ -44,6 +50,12 @@ fn main() -> ExitCode {
         "ifp" => cmd_ifp(&args[1..]),
         "bsp" => cmd_bsp(&args[1..]),
         "fsb" => cmd_fsb(&args[1..]),
+        "mission" => cmd_mission(&args[1..]),
+        "levels" => cmd_levels(&args[1..]),
+        "mls" => cmd_mls(&args[1..]),
+        "bik" => cmd_bik(&args[1..]),
+        "col" => cmd_col(&args[1..]),
+        "grf" => cmd_grf(&args[1..]),
         "exe" => cmd_exe(&args[1..]),
         "recomp" => cmd_recomp(),
         "help" | "--help" | "-h" => {
@@ -363,20 +375,156 @@ fn cmd_bsp(args: &[String]) -> Result<(), String> {
 
 fn cmd_fsb(args: &[String]) -> Result<(), String> {
     let path = arg(args, 0, "file.fsb")?;
-    let file = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-    let mut head = Vec::new();
-    file.take(4 * 1024 * 1024)
-        .read_to_end(&mut head)
-        .map_err(|e| format!("read {path}: {e}"))?;
-    let info = fsb::scan(&head)?;
+    let raw = read(path)?;
+    let bank = fsb::FsbBank::parse(&raw).map_err(|e| format!("{path}: {e}"))?;
     println!(
-        "{path}: {} header words={:?} sample names={}",
-        info.magic,
-        info.header_words,
-        info.sample_names.len()
+        "{path}: {} v0x{:X} flags=0x{:X} samples={} header=0x{:X} sample_headers=0x{:X} data@0x{:X} data_size={}",
+        bank.magic, bank.version, bank.flags, bank.samples.len(), bank.header_size,
+        bank.sample_headers_size, bank.data_start,
+        raw.len().saturating_sub(bank.data_start)
     );
-    for name in &info.sample_names {
-        println!("  {name}");
+    let limit = bank.samples.len().min(16);
+    for s in bank.samples.iter().take(limit) {
+        println!(
+            "  [{:4}] {:<34} codec={:<10} freq={:<6} ch={} samples={:<8} bytes={:<7} loop={}-{}",
+            s.index, s.name, s.codec(), s.freq, s.channels, s.samples, s.data_size, s.loop_start, s.loop_end
+        );
+    }
+    if bank.samples.len() > limit {
+        println!("  ... {} more samples (use `wav` with an index or name)", bank.samples.len() - limit);
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("wav") {
+        let selector = arg(args, 2, "sample index or name")?;
+        let out = arg(args, 3, "out.wav")?;
+        let idx = bank.find(selector).ok_or_else(|| format!("sample {selector:?} not found"))?;
+        let wav = bank.wav(&raw, idx).map_err(|e| format!("{}: {e}", bank.samples[idx].name))?;
+        std::fs::write(out, &wav).map_err(|e| format!("write {out}: {e}"))?;
+        let s = &bank.samples[idx];
+        println!(
+            "wrote {out}: sample [{}] {} ({}, {} Hz, {} ch, {} samples = {:.2} s), {} bytes WAV",
+            idx, s.name, s.codec(), s.freq, s.channels, s.samples,
+            s.samples as f64 / s.freq.max(1) as f64, wav.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_mission(args: &[String]) -> Result<(), String> {
+    let dir = arg(args, 0, "level_dir")?;
+    let setup = mission::load_level_setup(Path::new(dir))
+        .ok_or_else(|| format!("{dir}: resource1.glg missing or unreadable"))?;
+    println!("{dir}: mission setup (resource1.glg)");
+    println!("  player model   : {:?}", setup.player_model);
+    println!("  fog colour     : {:?}", setup.fog_colour);
+    println!("  fog start/end  : {:?} / {:?}", setup.fog_start, setup.fog_end);
+    println!("  near/far clip  : {:?} / {:?}", setup.near_clip, setup.far_clip);
+    println!("  weather        : {:?}", setup.startup_weather);
+    println!("  ambient        : {:?}", setup.ambient);
+    let name = Path::new(dir).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let texts = mission::mission_texts(Path::new(dir), name);
+    println!("  text entries   : {} ({})", texts.len(), if name.is_empty() { "" } else { name });
+    for (k, v) in texts.iter().take(5) {
+        println!("    {k} = {v}");
+    }
+    Ok(())
+}
+
+fn cmd_levels(args: &[String]) -> Result<(), String> {
+    let root = arg(args, 0, "game_dir")?;
+    let levels = mission::level_list(Path::new(root))?;
+    println!("{root}: {} levels in menu order (global/initscripts/resource23.glg)", levels.len());
+    for (i, lv) in levels.iter().enumerate() {
+        let dir = Path::new(root).join("levels").join(lv);
+        let setup = mission::load_level_setup(&dir);
+        match setup {
+            Some(s) => println!(
+                "  {:2}. {:<22} model={:<20} far_clip={:?} weather={:?}",
+                i + 1, lv, s.player_model.unwrap_or_default(), s.far_clip, s.startup_weather.unwrap_or_default()
+            ),
+            None => println!("  {:2}. {:<22} (no setup)", i + 1, lv),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_mls(args: &[String]) -> Result<(), String> {
+    let path = arg(args, 0, "file.mls")?;
+    let m = mls::MlsFile::parse(&read(path)?)?;
+    println!(
+        "{path}: MHLS v{} — {} script chunks, {} functions with CODE offsets, {} strings scanned (bytecode VM not executed)",
+        m.version, m.scripts.len(), m.function_count(), m.strings
+    );
+    let list = |v: &[String], n: usize| -> String {
+        let mut s = v.iter().take(n).cloned().collect::<Vec<_>>().join(", ");
+        if v.len() > n {
+            s.push_str(&format!(", ... (+{})", v.len() - n));
+        }
+        s
+    };
+    println!("  goals    ({:3}): {}", m.goals.len(), list(&m.goals, 16));
+    println!("  hunters  ({:3}): {}", m.hunters.len(), list(&m.hunters, 8));
+    println!("  triggers ({:3}): {}", m.triggers.len(), list(&m.triggers, 8));
+    println!("  states   ({:3}): {}", m.states.len(), list(&m.states, 12));
+    for s in m.scripts.iter().take(14) {
+        println!(
+            "  script {:<22} fn={:<2} code={:<6} data={:<6} {}",
+            s.name, s.functions.len(), s.code_size, s.data_size, list(&s.functions, 6)
+        );
+        if s.name == "levelscript" {
+            for f in s.funcs.iter().take(7) {
+                println!(
+                    "      entry {:<28} params {:>4} B  code @0x{:X}",
+                    f.name, f.params_size, f.code_offset
+                );
+            }
+        }
+    }
+    if m.scripts.len() > 14 {
+        println!("  ... {} more script chunks", m.scripts.len() - 14);
+    }
+    Ok(())
+}
+
+fn cmd_bik(args: &[String]) -> Result<(), String> {
+    let path = arg(args, 0, "file.bik")?;
+    let info = bik::BikInfo::parse(&read(path)?)?;
+    println!(
+        "{path}: {} {}x{} — {} frames @ {:.2} fps ({:.1} s), largest frame {} bytes, declared size {} bytes",
+        info.magic, info.width, info.height, info.frames, info.fps(), info.seconds(), info.largest_frame, info.declared_size
+    );
+    println!("  note: Bink pixel/audio codec is proprietary and not decoded; header only.");
+    Ok(())
+}
+
+fn cmd_col(args: &[String]) -> Result<(), String> {
+    let path = arg(args, 0, "collisions_pc.col")?;
+    let c = col::ColFile::parse(&read(path)?)?;
+    println!(
+        "{path}: declared {} entries, decoded {} ({} collision vertices, {} triangles from {} mesh entries)",
+        c.declared_entries, c.entries.len(), c.vertex_count(), c.face_count(), c.mesh_entries()
+    );
+    for e in c.entries.iter().take(16) {
+        println!(
+            "  {:<28} radius {:.2}  centre ({:.2}, {:.2}, {:.2})  verts {}  faces {}  entry {} bytes",
+            e.name, e.radius, e.centre[0], e.centre[1], e.centre[2], e.vertices.len(), e.faces.len(), e.raw_len
+        );
+    }
+    if c.entries.len() > 16 {
+        println!("  ... {} more entries", c.entries.len() - 16);
+    }
+    Ok(())
+}
+
+fn cmd_grf(args: &[String]) -> Result<(), String> {
+    let path = arg(args, 0, "mapai_pc.grf")?;
+    let g = grf::GrfFile::parse(&read(path)?)?;
+    println!(
+        "{path}: GNIA v{}, {} AI nodes ({} declared), {} links, {} named paths, {} zones, {} named points",
+        g.version, g.nodes.len(), g.declared_nodes, g.link_count(), g.paths.len(), g.zones.len(), g.names.len()
+    );
+    println!("  names: {}", g.names.iter().take(20).cloned().collect::<Vec<_>>().join(", "));
+    if let Some(p) = g.paths.first() {
+        println!("  paths: {} ({} nodes), ...", p.name, p.nodes.len());
     }
     Ok(())
 }
@@ -440,8 +588,8 @@ fn cmd_recomp() -> Result<(), String> {
         "\n{count} / {total} functions ({:.3}% by count), {bytes} code bytes ported",
         100.0 * count as f64 / total as f64
     );
-    println!("Asset layer: GLG/text scripts, GXT, TEX (DDS/DXT), MDL (PMLC), IFP (ANCT), DLRW world geometry, INST entities, FSB headers: implemented");
-    println!("Runtime (mh2play): software renderer + Win32 window/input, entities from modelspc.mdl placed in the world, first-person walk physics (collider from world triangles); reads only the game data files (no original exe or DLLs)");
-    println!("Next phases: animation playback, doors/triggers/game logic, audio (FSB), video (Bink), UI, remaining executable functions");
+    println!("Asset layer: GLG/text scripts, GXT, TEX (DDS/DXT), MDL (PMLC + skin palette), IFP (ANCT), DLRW world geometry, INST entities, FSB3/FSB4 + IMA ADPCM/WAV, MLS mission scripts (chunks/scripts/functions/strings), COL (class entries, spheres, vertices), GRF (GNIA header + node names), BIK header: implemented");
+    println!("Runtime (mh2play): software renderer + Win32 window/input, entities from modelspc.mdl, skinned characters + global player model (third person), HUD text/HP bar from gui_pc.tex, level menu with level icons, GXT objectives, door/trigger/save logic, simplified hunter AI (chase/attack), execution, F5/F9 save/load, music/speech/SFX via WinMM, walk physics (world triangles); reads only the game data files (no original exe or DLLs)");
+    println!("Not done: MLS bytecode VM (functions/offsets/code bytes are decoded, opcodes are not executed), exact original AI/animation state graphs, Bink video decoding, COL character/state volume layouts, physics on COL meshes, remaining executable functions");
     Ok(())
 }

@@ -17,7 +17,7 @@
 
 use crate::binio::{cstr, f32le, u16le, u32le};
 use crate::container::{parse_leeds_header, read_u32_table, unwrap_z2hm};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const OBJECT_HEADER_SIZE: usize = 0xB4; // 180
 pub const MATERIAL_ID_SIZE: usize = 44; // 0x2C
@@ -165,6 +165,14 @@ pub struct Mesh {
     pub invalid_vertices: usize,
 }
 
+/// Record of the animation-id table (`u16 id, u16 flags, u32 bone`).
+#[derive(Debug, Clone, Copy)]
+pub struct AnimBone {
+    pub anim_id: u16,
+    pub flags: u16,
+    pub bone_offset: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct MdlEntry {
     pub index_offset: usize,
@@ -174,11 +182,26 @@ pub struct MdlEntry {
     pub empty: bool,
     pub bones: Vec<Bone>,
     pub meshes: Vec<Mesh>,
+    /// Bone offsets of the skin palette, in vertex-index order (DFS order of
+    /// the bone hierarchy; equals the animation-id table order when present).
+    pub skin_order: Vec<u32>,
+    /// Animation-id table: maps IFP track `bone_id` values to bones.
+    pub anim_bones: Vec<AnimBone>,
 }
 
 impl MdlEntry {
     pub fn bone(&self, offset: u32) -> Option<&Bone> {
         self.bones.iter().find(|b| b.offset == offset as usize)
+    }
+
+    /// True when the entry has skinned meshes and a bone table usable for skinning.
+    pub fn has_skin(&self) -> bool {
+        !self.anim_bones.is_empty() && self.meshes.iter().any(|m| m.vertex_format.has_skin())
+    }
+
+    /// Look up the animation id of a bone (0 when the bone is not animated).
+    pub fn anim_id_of(&self, bone_offset: u32) -> Option<u16> {
+        self.anim_bones.iter().find(|a| a.bone_offset == bone_offset).map(|a| a.anim_id)
     }
 
     /// Name of the entry's root bone (matches the INST class names, e.g.
@@ -294,6 +317,50 @@ struct ObjInfo {
     parent_bone: u32,
     object_data: u32,
     object_type: u32,
+}
+
+/// DFS order of the bone hierarchy (child first, then siblings).
+fn compute_skin_order(bones: &[Bone], root: u32) -> Vec<u32> {
+    fn walk(offset: u32, bones: &[Bone], out: &mut Vec<u32>, seen: &mut HashSet<u32>) {
+        if offset == 0 || !seen.insert(offset) {
+            return;
+        }
+        let Some(b) = bones.iter().find(|b| b.offset == offset as usize) else { return };
+        out.push(offset);
+        walk(b.child, bones, out, seen);
+        walk(b.sibling, bones, out, seen);
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    walk(root, bones, &mut out, &mut seen);
+    out
+}
+
+/// Read the animation-id table pointed to by entry body word at +0x28:
+/// consecutive records `u16 anim_id, u16 flags, u32 bone_offset` whose bone
+/// offsets all belong to the entry skeleton.
+fn read_anim_bones(data: &[u8], body_offset: usize, bones: &[Bone]) -> Vec<AnimBone> {
+    if body_offset + 0x2C > data.len() {
+        return Vec::new();
+    }
+    let Some(ptr) = u32le(data, body_offset + 0x28) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut p = ptr as usize;
+    while out.len() < 1024 && p + 8 <= data.len() {
+        let Some(id) = u16le(data, p) else { break };
+        let Some(flags) = u16le(data, p + 2) else { break };
+        let Some(bone) = u32le(data, p + 4) else { break };
+        if !bones.iter().any(|b| b.offset == bone as usize) {
+            break;
+        }
+        out.push(AnimBone { anim_id: id, flags, bone_offset: bone });
+        p += 8;
+    }
+    if out.len() < 2 {
+        Vec::new()
+    } else {
+        out
+    }
 }
 
 fn score_objinfo_chain(data: &[u8], first: u32, last: u32) -> i32 {
@@ -596,6 +663,11 @@ impl Mdl {
             let root_bone = eff(0);
             let skin_palette_index = eff(8);
             let bones = read_bones(&data, root_bone);
+            let anim_bones = read_anim_bones(&data, body_offset, &bones);
+            let mut skin_order = compute_skin_order(&bones, root_bone);
+            if !anim_bones.is_empty() {
+                skin_order = anim_bones.iter().map(|a| a.bone_offset).collect();
+            }
 
             let sentinel = body + 20;
             let cand_a = (eff(0x14), eff(0x18));
@@ -630,6 +702,8 @@ impl Mdl {
                 empty,
                 bones,
                 meshes,
+                skin_order,
+                anim_bones,
             });
 
             if current == last_entry || next == 0 || next == current {
@@ -639,6 +713,53 @@ impl Mdl {
         }
         if entries.is_empty() {
             return Err("PMLC contains no model entries".into());
+        }
+
+        // Some character entries have no animation-id table of their own (for
+        // example `leo_bodA`, `asy_bodB`). The id of a bone only depends on its
+        // name (Bip01=1000, Bip01_Pelvis=1045, ...), so fill the missing tables
+        // from entries that do have one, in DFS skin-palette order.
+        let mut name_ids: HashMap<String, u16> = HashMap::new();
+        for e in &entries {
+            for a in &e.anim_bones {
+                if a.anim_id == 0xFFFF {
+                    continue;
+                }
+                if let Some(b) = e.bones.iter().find(|b| b.offset == a.bone_offset as usize) {
+                    let key = b.name.to_ascii_lowercase();
+                    if !key.is_empty() {
+                        name_ids.entry(key).or_insert(a.anim_id);
+                    }
+                }
+            }
+        }
+        for e in entries.iter_mut() {
+            if !e.anim_bones.is_empty() || name_ids.is_empty() {
+                continue;
+            }
+            if !e.meshes.iter().any(|m| m.vertex_format.has_skin()) {
+                continue;
+            }
+            let mut table = Vec::with_capacity(e.skin_order.len());
+            let mut matched = 0usize;
+            for (i, off) in e.skin_order.iter().enumerate() {
+                let Some(b) = e.bones.iter().find(|b| b.offset == *off as usize) else { continue };
+                let id = if i == 0 {
+                    0xFFFF
+                } else {
+                    match name_ids.get(&b.name.to_ascii_lowercase()) {
+                        Some(&id) => {
+                            matched += 1;
+                            id
+                        }
+                        None => 0xFFFF,
+                    }
+                };
+                table.push(AnimBone { anim_id: id, flags: 0, bone_offset: *off });
+            }
+            if table.len() >= 3 && matched * 2 >= table.len() {
+                e.anim_bones = table;
+            }
         }
 
         Ok(Mdl {
@@ -719,3 +840,4 @@ impl Mdl {
         out
     }
 }
+
